@@ -91,14 +91,14 @@ export default function AgyOpsBackup({
     timeZone: 'Asia/Shanghai',
     morningTime: '08:00',
     eveningTime: '20:00',
-    breakingThreshold: 8.5,
+    breakingThreshold: '8.5',
     quietStart: '23:30',
     quietEnd: '07:30',
-    agyHeartbeatTimeoutMinutes: 75,
-    breakingFallbackDelayMinutes: 20,
-    rawRetentionDays: 7,
-    lowScoreRetentionDays: 14,
-    highScoreThreshold: 7.0,
+    agyHeartbeatTimeoutMinutes: '75',
+    breakingFallbackDelayMinutes: '20',
+    rawRetentionDays: '7',
+    lowScoreRetentionDays: '14',
+    highScoreThreshold: '7.0',
   });
 
   const [savingSettings, setSavingSettings] = useState(false);
@@ -125,14 +125,14 @@ export default function AgyOpsBackup({
       timeZone: settings.timeZone || 'Asia/Shanghai',
       morningTime: settings.morningTime || '08:00',
       eveningTime: settings.eveningTime || '20:00',
-      breakingThreshold: Number(settings.breakingThreshold ?? 8.5),
+      breakingThreshold: String(settings.breakingThreshold ?? 8.5),
       quietStart: settings.quietStart || '23:30',
       quietEnd: settings.quietEnd || '07:30',
-      agyHeartbeatTimeoutMinutes: Number(settings.agyHeartbeatTimeoutMinutes ?? 75),
-      breakingFallbackDelayMinutes: Number(settings.breakingFallbackDelayMinutes ?? 20),
-      rawRetentionDays: Number(settings.rawRetentionDays ?? 7),
-      lowScoreRetentionDays: Number(settings.lowScoreRetentionDays ?? 14),
-      highScoreThreshold: Number(settings.highScoreThreshold ?? 7.0),
+      agyHeartbeatTimeoutMinutes: String(settings.agyHeartbeatTimeoutMinutes ?? 75),
+      breakingFallbackDelayMinutes: String(settings.breakingFallbackDelayMinutes ?? 20),
+      rawRetentionDays: String(settings.rawRetentionDays ?? 7),
+      lowScoreRetentionDays: String(settings.lowScoreRetentionDays ?? 14),
+      highScoreThreshold: String(settings.highScoreThreshold ?? 7.0),
     });
   }, [settings]);
 
@@ -181,23 +181,82 @@ export default function AgyOpsBackup({
 
   const googleClientConfigured = Boolean(resolveGoogleClientId());
 
+  function parseNumericField(raw, { label, min, max, integer = false }) {
+    const trimmed = String(raw ?? '').trim();
+    if (!trimmed) {
+      return { error: `请填写「${label}」（有效范围 ${min}–${max}）。` };
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed < min || parsed > max) {
+      return { error: `「${label}」需为 ${min}–${max} 之间的有效数值。` };
+    }
+    if (integer && !Number.isInteger(parsed)) {
+      return { error: `「${label}」需为 ${min}–${max} 之间的整数。` };
+    }
+    return { value: parsed };
+  }
+
   async function handleSaveSettingsSubmit(e) {
     e.preventDefault();
     setFeedback({ type: '', message: '' });
+
+    const checks = {
+      agyHeartbeatTimeoutMinutes: parseNumericField(form.agyHeartbeatTimeoutMinutes, {
+        label: '心跳超时告警 (分钟)',
+        min: 15,
+        max: 360,
+        integer: true,
+      }),
+      breakingFallbackDelayMinutes: parseNumericField(form.breakingFallbackDelayMinutes, {
+        label: '突发兜底接管延迟 (分钟)',
+        min: 5,
+        max: 120,
+        integer: true,
+      }),
+      breakingThreshold: parseNumericField(form.breakingThreshold, {
+        label: '突发即时推送阈值',
+        min: 6.0,
+        max: 10.0,
+      }),
+      rawRetentionDays: parseNumericField(form.rawRetentionDays, {
+        label: '原始批次热存天数',
+        min: 1,
+        max: 90,
+        integer: true,
+      }),
+      lowScoreRetentionDays: parseNumericField(form.lowScoreRetentionDays, {
+        label: '低分事件热存天数',
+        min: 3,
+        max: 180,
+        integer: true,
+      }),
+      highScoreThreshold: parseNumericField(form.highScoreThreshold, {
+        label: '高分永久保留分数线',
+        min: 5.0,
+        max: 9.5,
+      }),
+    };
+
+    const firstInvalid = Object.values(checks).find((item) => item.error);
+    if (firstInvalid) {
+      setFeedback({ type: 'error', message: firstInvalid.error });
+      return;
+    }
+
     setSavingSettings(true);
     try {
       await onSaveSettings?.({
         timeZone: form.timeZone,
         morningTime: form.morningTime,
         eveningTime: form.eveningTime,
-        breakingThreshold: Number(form.breakingThreshold),
+        breakingThreshold: checks.breakingThreshold.value,
         quietStart: form.quietStart,
         quietEnd: form.quietEnd,
-        agyHeartbeatTimeoutMinutes: Number(form.agyHeartbeatTimeoutMinutes),
-        breakingFallbackDelayMinutes: Number(form.breakingFallbackDelayMinutes),
-        rawRetentionDays: Number(form.rawRetentionDays),
-        lowScoreRetentionDays: Number(form.lowScoreRetentionDays),
-        highScoreThreshold: Number(form.highScoreThreshold),
+        agyHeartbeatTimeoutMinutes: checks.agyHeartbeatTimeoutMinutes.value,
+        breakingFallbackDelayMinutes: checks.breakingFallbackDelayMinutes.value,
+        rawRetentionDays: checks.rawRetentionDays.value,
+        lowScoreRetentionDays: checks.lowScoreRetentionDays.value,
+        highScoreThreshold: checks.highScoreThreshold.value,
       });
       setFeedback({ type: 'success', message: '推送调度、静默窗口、超时阈值与冷存留存策略已保存。' });
       onNotify?.('运维与调度设置已保存', 'success');
@@ -409,7 +468,7 @@ export default function AgyOpsBackup({
                   max="360"
                   value={form.agyHeartbeatTimeoutMinutes}
                   onChange={(e) =>
-                    setForm((f) => ({ ...f, agyHeartbeatTimeoutMinutes: Number(e.target.value) }))
+                    setForm((f) => ({ ...f, agyHeartbeatTimeoutMinutes: e.target.value }))
                   }
                   className="w-full rounded-md border border-[#D4CFC4] bg-white px-2.5 py-1.5 text-xs font-mono-tabular text-[#0F172A]"
                 />
@@ -428,7 +487,7 @@ export default function AgyOpsBackup({
                   max="120"
                   value={form.breakingFallbackDelayMinutes}
                   onChange={(e) =>
-                    setForm((f) => ({ ...f, breakingFallbackDelayMinutes: Number(e.target.value) }))
+                    setForm((f) => ({ ...f, breakingFallbackDelayMinutes: e.target.value }))
                   }
                   className="w-full rounded-md border border-[#D4CFC4] bg-white px-2.5 py-1.5 text-xs font-mono-tabular text-[#0F172A]"
                 />
@@ -552,7 +611,7 @@ export default function AgyOpsBackup({
                 step="0.1"
                 value={form.breakingThreshold}
                 onChange={(e) =>
-                  setForm((f) => ({ ...f, breakingThreshold: Number(e.target.value) }))
+                  setForm((f) => ({ ...f, breakingThreshold: e.target.value }))
                 }
                 className="w-full rounded-md border border-[#D4CFC4] bg-white px-2.5 py-1.5 text-xs font-mono-tabular text-[#0F172A]"
               />
@@ -593,7 +652,7 @@ export default function AgyOpsBackup({
                   max="90"
                   value={form.rawRetentionDays}
                   onChange={(e) =>
-                    setForm((f) => ({ ...f, rawRetentionDays: Number(e.target.value) }))
+                    setForm((f) => ({ ...f, rawRetentionDays: e.target.value }))
                   }
                   className="w-full rounded-md border border-[#D4CFC4] bg-white px-2.5 py-1.5 text-xs font-mono-tabular text-[#0F172A]"
                 />
@@ -608,7 +667,7 @@ export default function AgyOpsBackup({
                   max="180"
                   value={form.lowScoreRetentionDays}
                   onChange={(e) =>
-                    setForm((f) => ({ ...f, lowScoreRetentionDays: Number(e.target.value) }))
+                    setForm((f) => ({ ...f, lowScoreRetentionDays: e.target.value }))
                   }
                   className="w-full rounded-md border border-[#D4CFC4] bg-white px-2.5 py-1.5 text-xs font-mono-tabular text-[#0F172A]"
                 />
@@ -624,7 +683,7 @@ export default function AgyOpsBackup({
                   step="0.5"
                   value={form.highScoreThreshold}
                   onChange={(e) =>
-                    setForm((f) => ({ ...f, highScoreThreshold: Number(e.target.value) }))
+                    setForm((f) => ({ ...f, highScoreThreshold: e.target.value }))
                   }
                   className="w-full rounded-md border border-[#D4CFC4] bg-white px-2.5 py-1.5 text-xs font-mono-tabular text-[#0F172A]"
                 />

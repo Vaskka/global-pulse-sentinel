@@ -105,8 +105,8 @@ export default function SourcesRules({
   const [formUrl, setFormUrl] = useState('');
   const [formKeyword, setFormKeyword] = useState('');
   const [formEdition, setFormEdition] = useState('en-US');
-  const [formInterval, setFormInterval] = useState(30);
-  const [formWeight, setFormWeight] = useState(0.8);
+  const [formInterval, setFormInterval] = useState('30');
+  const [formWeight, setFormWeight] = useState('0.8');
   const [formLanguage, setFormLanguage] = useState('en');
   const [submittingSource, setSubmittingSource] = useState(false);
 
