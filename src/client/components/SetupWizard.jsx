@@ -167,15 +167,15 @@ export default function SetupWizard({
   const automationPrompt = useMemo(() => {
     const tokenHint = revealedTokens?.workerSecret || '<你的 WORKER_SECRET>';
     return `每隔 30 分钟执行一次全球情报哨兵精炼任务：
-1. 调用 GET ${originUrl}/api/worker/pending-batches（请求头 Authorization: Bearer ${tokenHint}）获取待分析的多源聚类事件与简报综述请求。
-2. 若返回 clusters 为空且 needsDigestOverview 为 false，直接结束。
-3. 严格按智库标准，将每组聚类提炼为中文精炼事件：
-   - 合并同一事件的多源聚类 clusterIds
+1. 调用 GET ${originUrl}/api/worker/pending-batches（请求头 Authorization: Bearer ${tokenHint}）原子认领本批次待分析聚类（返回含 batchId、shouldRunLlm、clusters、needsDigestOverview、targetDigestSlot、targetPeriodKey）。
+2. 若返回 shouldRunLlm === false，或 clusters 为空且 needsDigestOverview === false，请直接结束本次任务，不要进行任何模型分析，避免消耗订阅额度。
+3. 严格按智库标准，将本批次 clusters 提炼为中文精炼事件：
+   - 合并同一事件的多源聚类 clusterIds；对明确无价值的低信号聚类可填入 discardedClusterIds 列表（未入选 events 的同批次聚类也会自动标记丢弃，不会反复入队）
    - domain 归类为 tech_ai / geopolitics / macro_finance / science 之一
    - titleZh（精炼专业中文标题）、summaryZh（2-3 句核心事实与影响分析）、importanceScore（1.0-10.0）、tags、isBreaking（>=8.5 且具有重大即时冲击）
-   - 若 needsDigestOverview 为 true，额外撰写 2-4 句《全球核心脉络》跨领域宏观综述 digestOverviewZh
-4. 将结果 POST 至 ${originUrl}/api/worker/submit-results（同样携带 Bearer Token）。
-5. 如遇到订阅额度耗尽或限流错误，立即 POST ${originUrl}/api/worker/report-status 发送 {"status":"quota_exhausted","message":"AGY 订阅额度触顶"}，触发飞书告警并切换至算法兜底模式。`;
+   - 仅当 needsDigestOverview === true 时，额外撰写 2-4 句《全球核心脉络》跨领域宏观综述 digestOverviewZh
+4. 将结果 POST 至 ${originUrl}/api/worker/submit-results（同样携带 Bearer Token），请求体务必原样回传本批次的 batchId、targetDigestSlot、targetPeriodKey（以及 events、discardedClusterIds、digestOverviewZh），确保严格幂等与整批消费不重复。
+5. 如遇到订阅额度耗尽、限流或执行异常，立即 POST ${originUrl}/api/worker/report-status 发送 {"status":"quota_exhausted","batchId":"<上述返回的 batchId>","message":"AGY 订阅额度触顶"}，以便服务端立即释放该批次租约、发送飞书告警并切换至算法兜底模式。`;
   }, [originUrl, revealedTokens]);
 
   const cliCommand = useMemo(() => {

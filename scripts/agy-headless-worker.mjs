@@ -145,7 +145,7 @@ function buildCurationPrompt(batch) {
         '1.0-4.9': '低影响或噪音，可合并或给低分',
       },
       rules: [
-        '每个 pending cluster 必须被归入某个输出事件的 clusterIds 数组（同一事件的多条 cluster 合并为一个事件）。',
+        '每个高价值 pending cluster 必须被归入某个输出事件的 clusterIds 数组（同一事件的多条 cluster 合并为一个事件）；明显低价值或重复噪音 cluster 的 clusterId 可放入 discardedClusterIds 显式丢弃，避免重复消费。',
         'titleZh 保持简练智库风中文标题（15-40字），summaryZh 用 2-3 句客观中文写清核心事实、关键主体/数字与战略影响。',
         'isBreaking 仅在 importanceScore >= 8.5 时设为 true。',
         needsDigestOverview
@@ -216,10 +216,16 @@ export function extractCurationPayload(stdout) {
 
   for (const candidate of candidates) {
     if (candidate && typeof candidate === 'object' && Array.isArray(candidate.events)) {
+      const discardedClusterIds = Array.isArray(candidate.discardedClusterIds)
+        ? candidate.discardedClusterIds
+            .filter((id) => typeof id === 'string' && id.trim().length > 0)
+            .map((id) => id.trim())
+        : [];
       return {
         events: candidate.events,
         digestOverviewZh:
           typeof candidate.digestOverviewZh === 'string' ? candidate.digestOverviewZh : null,
+        discardedClusterIds,
       };
     }
   }
@@ -229,15 +235,15 @@ export function extractCurationPayload(stdout) {
   );
 }
 
-async function reportWorkerStatus(cfg, { status, message, model }, dryRun) {
+async function reportWorkerStatus(cfg, { status, message, model, batchId = null }, dryRun) {
   if (dryRun) {
-    console.log('[dry-run] Would report worker status:', { status, message, model });
+    console.log('[dry-run] Would report worker status:', { status, message, model, batchId });
     return;
   }
   try {
     await workerFetch(cfg, '/api/worker/report-status', {
       method: 'POST',
-      body: { status, message, model },
+      body: { status, message, model, batchId },
     });
   } catch (err) {
     console.error('Failed to report worker status to server:', err.message);
@@ -245,18 +251,22 @@ async function reportWorkerStatus(cfg, { status, message, model }, dryRun) {
 }
 
 async function runCuration(cfg, { dryRun = false } = {}) {
-  console.log(`[curate] Fetching pending batches from ${cfg.serviceUrl}/api/worker/pending-batches ...`);
-  const batch = await workerFetch(cfg, '/api/worker/pending-batches');
+  const endpoint = `/api/worker/pending-batches${dryRun ? '?dryRun=1' : ''}`;
+  console.log(`[curate] Fetching pending batches from ${cfg.serviceUrl}${endpoint} ...`);
+  const batch = await workerFetch(cfg, endpoint);
   const clusters = Array.isArray(batch?.clusters) ? batch.clusters : [];
   const needsDigestOverview = Boolean(batch?.needsDigestOverview);
+  const batchId = batch?.batchId || null;
+  const targetDigestSlot = batch?.targetDigestSlot || null;
+  const targetPeriodKey = batch?.targetPeriodKey || null;
 
-  if (clusters.length === 0 && !needsDigestOverview) {
-    console.log('[curate] No pending clusters and no digest overview requested. Exiting cleanly.');
-    return { skipped: true, clusters: 0 };
+  if (batch?.shouldRunLlm === false || (clusters.length === 0 && !needsDigestOverview)) {
+    console.log('[curate] shouldRunLlm=false (no pending clusters or digest overview). Exiting cleanly with 0 AGY calls.');
+    return { skipped: true, clusters: 0, batchId };
   }
 
   console.log(
-    `[curate] Found ${clusters.length} pending cluster(s), needsDigestOverview=${needsDigestOverview}. Running ${cfg.agyBin}...`,
+    `[curate] Claimed batchId=${batchId || 'none'} with ${clusters.length} pending cluster(s), needsDigestOverview=${needsDigestOverview}. Running ${cfg.agyBin}...`,
   );
 
   const prompt = buildCurationPrompt(batch);
@@ -282,7 +292,7 @@ async function runCuration(cfg, { dryRun = false } = {}) {
 
   if (proc.error) {
     const msg = `Failed to spawn ${cfg.agyBin}: ${proc.error.message}`;
-    await reportWorkerStatus(cfg, { status: 'error', message: msg, model: cfg.model }, dryRun);
+    await reportWorkerStatus(cfg, { status: 'error', message: msg, model: cfg.model, batchId }, dryRun);
     throw new Error(msg);
   }
 
@@ -291,8 +301,8 @@ async function runCuration(cfg, { dryRun = false } = {}) {
     const isQuota = QUOTA_ERROR_RE.test(combinedErr);
     const status = isQuota ? 'quota_exhausted' : 'error';
     const message = (proc.stderr || proc.stdout || `agy exited with code ${proc.status}`).trim().slice(0, 600);
-    console.error(`[curate] agy failed (exit=${proc.status}, status=${status}): ${message}`);
-    await reportWorkerStatus(cfg, { status, message, model: cfg.model }, dryRun);
+    console.error(`[curate] agy failed (exit=${proc.status}, status=${status}, batchId=${batchId}): ${message}`);
+    await reportWorkerStatus(cfg, { status, message, model: cfg.model, batchId }, dryRun);
     throw new Error(`AGY headless run failed (${status}): ${message}`);
   }
 
@@ -304,7 +314,7 @@ async function runCuration(cfg, { dryRun = false } = {}) {
     const status = isQuota ? 'quota_exhausted' : 'error';
     await reportWorkerStatus(
       cfg,
-      { status, message: err.message.slice(0, 600), model: cfg.model },
+      { status, message: err.message.slice(0, 600), model: cfg.model, batchId },
       dryRun,
     );
     throw err;
@@ -312,18 +322,23 @@ async function runCuration(cfg, { dryRun = false } = {}) {
 
   const clusterIdsConsumed = clusters.map((c) => c.clusterId || c.id).filter(Boolean);
   const submission = {
+    batchId,
+    targetDigestSlot,
+    targetPeriodKey,
     events: parsed.events,
     digestOverviewZh: parsed.digestOverviewZh,
-    model: cfg.model,
+    discardedClusterIds: parsed.discardedClusterIds || [],
+    consumedClusterIds: clusterIdsConsumed,
     clusterIdsConsumed,
+    model: cfg.model,
   };
 
   if (dryRun) {
     console.log('[dry-run] Parsed curation output:', JSON.stringify(submission, null, 2));
-    return { skipped: false, dryRun: true, eventsCount: parsed.events.length };
+    return { skipped: false, dryRun: true, batchId, eventsCount: parsed.events.length };
   }
 
-  console.log(`[curate] Submitting ${parsed.events.length} curated event(s) to server...`);
+  console.log(`[curate] Submitting ${parsed.events.length} curated event(s) for batchId=${batchId || 'none'}...`);
   const res = await workerFetch(cfg, '/api/worker/submit-results', {
     method: 'POST',
     body: submission,

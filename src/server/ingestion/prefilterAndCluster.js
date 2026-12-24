@@ -335,12 +335,16 @@ function normalizeClusterToken(token) {
 function extractFeatures(item) {
   const title = String(item?.title || '');
   const snippetLead = truncateText(item?.snippet || '', 160);
+  const normalizedTitleForEntities = title.replace(
+    /(\d+(?:\.\d+)?)\s*(bps|basis\s+points?)/gi,
+    '$1bps'
+  );
   const combined = `${title} ${title} ${snippetLead}`; // Weight title 2x
 
   const entities = new Set();
   // Capture uppercase acronyms, capitalized proper nouns, and model/rate tokens (GPT-5, 50bps, M4)
   const entityRegex = /\b(?:[A-Z]{2,}[0-9-]*|[A-Z][a-z]{2,}(?:-[A-Z0-9][a-z0-9]*)?|\d+(?:\.\d+)?(?:bps|%|nm|GW|T|B))\b/g;
-  const titleEntities = title.match(entityRegex) || [];
+  const titleEntities = normalizedTitleForEntities.match(entityRegex) || [];
   for (const ent of titleEntities) {
     const norm = normalizeClusterToken(ent.replace(/-/g, ''));
     if (norm.length >= 2 && !STOPWORDS.has(norm)) {
@@ -355,7 +359,7 @@ function extractFeatures(item) {
   const cleaned = combined
     .normalize('NFKC')
     .replace(/([a-zA-Z])-(\d+)/g, '$1$2')
-    .replace(/(\d+)\s+(bps|basis\s+points?)/gi, '$1bps $1 bps')
+    .replace(/(\d+(?:\.\d+)?)\s*(bps|basis\s+points?)/gi, '$1bps $1 bps')
     .toLowerCase();
 
   const latinWords = cleaned.match(/[a-z0-9]{2,}/g) || [];
@@ -807,6 +811,543 @@ export function processRawItems({
       filterRejected: newUniqueRawItems.length - passedItems.length,
       clustersCreated: clusters.length,
       fastTrackBreakingCount: clusters.filter((c) => c.fastTrackBreaking).length,
+    },
+  };
+}
+
+const MAX_MERGED_SOURCES = 10;
+const CURATED_ABSORB_THRESHOLD_SAME_DOMAIN = 0.36;
+const CURATED_ABSORB_THRESHOLD_CROSS_DOMAIN = 0.5;
+const PENDING_MERGE_THRESHOLD_SAME_DOMAIN = 0.3;
+const PENDING_MERGE_THRESHOLD_CROSS_DOMAIN = 0.44;
+const ESCALATION_SCORE_DELTA = 1.5;
+
+const DEFAULT_BOOST_DELTA_MAP = new Map(
+  (DEFAULT_FILTER_RULES.boostPatterns || []).map((p) => [
+    p.id,
+    Number.isFinite(Number(p.delta)) ? Number(p.delta) : 1.4,
+  ])
+);
+
+function normalizeCompactSource(src, fallbackIso) {
+  if (!src || typeof src !== 'object') return null;
+  const url = String(src.url || '').trim();
+  const canonicalUrl = src.canonicalUrl
+    ? canonicalizeUrl(src.canonicalUrl)
+    : canonicalizeUrl(url);
+  if (!url && !canonicalUrl && !src.title) return null;
+
+  return {
+    sourceId: src.sourceId || 'unknown',
+    sourceName: src.sourceName || src.sourceId || 'Unknown Source',
+    url: url || canonicalUrl,
+    canonicalUrl,
+    title: truncateText(src.title || '', 180),
+    snippet: truncateText(src.snippet || '', MAX_SNIPPET_LENGTH),
+    publishedAt: src.publishedAt || fallbackIso,
+    authorityWeight: Number(src.authorityWeight ?? 0.75),
+  };
+}
+
+function getSourceIdentityKey(src) {
+  const canonical = src?.canonicalUrl || canonicalizeUrl(src?.url || '');
+  if (src?.sourceId && src.sourceId !== 'unknown') {
+    return `id:${src.sourceId}`;
+  }
+  if (canonical) {
+    return `url:${canonical}`;
+  }
+  return `name:${String(src?.sourceName || '').toLowerCase()}|${titleFingerprint(src?.title || '')}`;
+}
+
+function collectRecordKeysAndViews(record) {
+  const urlSet = new Set();
+  const titleFpSet = new Set();
+  const views = [];
+
+  const addUrl = (u) => {
+    const c = canonicalizeUrl(u || '');
+    if (c) urlSet.add(c);
+  };
+  const addTitleFp = (t) => {
+    const clean = String(t || '').trim();
+    if (!clean) return;
+    // Strip leading "[Domain Label] " prefix from algoTitle for consistent fingerprinting
+    const stripped = clean.replace(/^\[[^\]]{1,24}\]\s*/, '');
+    if (stripped) titleFpSet.add(titleFingerprint(stripped));
+  };
+
+  addUrl(record?.leadUrl);
+  addUrl(record?.url);
+
+  const primaryTitle = String(
+    record?.leadTitle || record?.titleZh || record?.algoTitle || record?.title || ''
+  ).trim();
+  const primarySnippet = String(
+    record?.leadSnippet || record?.summaryZh || record?.algoSummary || record?.snippet || ''
+  ).trim();
+
+  if (record?.leadTitle) addTitleFp(record.leadTitle);
+  if (record?.titleZh) addTitleFp(record.titleZh);
+  if (record?.algoTitle) addTitleFp(record.algoTitle);
+  if (record?.title) addTitleFp(record.title);
+
+  if (primaryTitle || primarySnippet) {
+    views.push(extractFeatures({ title: primaryTitle, snippet: primarySnippet }));
+  }
+
+  // Also add cleaned algoTitle view if distinct from primaryTitle (e.g. curated event has Chinese titleZh + English algoTitle)
+  if (record?.algoTitle && record.algoTitle !== primaryTitle) {
+    const cleanAlgo = String(record.algoTitle).replace(/^\[[^\]]{1,24}\]\s*/, '');
+    views.push(extractFeatures({ title: cleanAlgo, snippet: record?.leadSnippet || '' }));
+  }
+
+  const sources = Array.isArray(record?.sources) ? record.sources : [];
+  const sourceTitleList = [];
+  const sourceSnippetList = [];
+
+  for (let i = 0; i < sources.length; i += 1) {
+    const src = sources[i];
+    if (!src || typeof src !== 'object') continue;
+    addUrl(src.canonicalUrl || src.url);
+    if (src.title) {
+      addTitleFp(src.title);
+      sourceTitleList.push(String(src.title));
+    }
+    if (src.snippet) {
+      sourceSnippetList.push(String(src.snippet));
+    }
+    // Keep per-source views for top 4 sources so English sources on Chinese-curated events match cleanly
+    if (i < 4 && (src.title || src.snippet)) {
+      views.push(extractFeatures({ title: src.title || '', snippet: src.snippet || '' }));
+    }
+  }
+
+  if (sourceTitleList.length > 1) {
+    views.push(
+      extractFeatures({
+        title: sourceTitleList.slice(0, 3).join(' '),
+        snippet: sourceSnippetList.slice(0, 2).join(' '),
+      })
+    );
+  }
+
+  const nonEmptyViews = views.filter((v) => v.tokens.size > 0);
+  return { urlSet, titleFpSet, views: nonEmptyViews };
+}
+
+function hasSetOverlap(setA, setB) {
+  if (!setA || !setB || setA.size === 0 || setB.size === 0) return false;
+  const [smaller, larger] = setA.size <= setB.size ? [setA, setB] : [setB, setA];
+  for (const val of smaller) {
+    if (larger.has(val)) return true;
+  }
+  return false;
+}
+
+function computeMaxViewSimilarity(viewsA, viewsB, idfMap) {
+  if (!viewsA.length || !viewsB.length) return 0;
+  let maxSim = 0;
+  for (const featA of viewsA) {
+    for (const featB of viewsB) {
+      const sim = computeFeatureSimilarity(featA, featB, idfMap);
+      if (sim > maxSim) maxSim = sim;
+    }
+  }
+  return maxSim;
+}
+
+function estimateBoostDeltaFromSignals(boostSignals = []) {
+  if (!Array.isArray(boostSignals) || boostSignals.length === 0) return 0;
+  let maxDelta = 0;
+  for (const sig of boostSignals) {
+    if (typeof sig !== 'string') continue;
+    if (sig.startsWith('custom:')) {
+      maxDelta = Math.max(maxDelta, 1.2);
+    } else if (DEFAULT_BOOST_DELTA_MAP.has(sig)) {
+      maxDelta = Math.max(maxDelta, DEFAULT_BOOST_DELTA_MAP.get(sig));
+    } else {
+      maxDelta = Math.max(maxDelta, 1.4);
+    }
+  }
+  const multiBonus = boostSignals.length >= 2 ? 0.3 : 0;
+  return Math.min(2.6, maxDelta + multiBonus);
+}
+
+/**
+ * Reconcile newly formed single-tick clusters against:
+ *   Stage 1: Recent 24h curated events (silently attach new sources at ZERO AGY quota
+ *            unless score escalated by >= +1.5).
+ *   Stage 2: Active pending / leased clusters across ticks (merge multi-outlet coverage
+ *            into the same cluster, preferring `pending` over `leased`).
+ *   Stage 3: Remaining genuinely brand-new stories queued as `newPendingClusters`.
+ *
+ * @param {{
+ *   clusters?: Array<object>,
+ *   existingPendingClusters?: Array<object>,
+ *   recentCuratedEvents?: Array<object>,
+ *   now?: Date|string|number
+ * }} params
+ */
+export function reconcileClustersAgainstHistory({
+  clusters = [],
+  existingPendingClusters = [],
+  recentCuratedEvents = [],
+  now = new Date(),
+} = {}) {
+  const nowDate = now instanceof Date ? now : new Date(now);
+  const nowMs = Number.isNaN(nowDate.getTime()) ? Date.now() : nowDate.getTime();
+  const nowIso = new Date(nowMs).toISOString();
+
+  const validClusters = (Array.isArray(clusters) ? clusters : []).filter(
+    (c) => c && typeof c === 'object'
+  );
+  const validCurated = (Array.isArray(recentCuratedEvents) ? recentCuratedEvents : []).filter(
+    (e) => e && typeof e === 'object' && (e.id || e.eventId)
+  );
+  const validPending = (Array.isArray(existingPendingClusters)
+    ? existingPendingClusters
+    : []
+  ).filter((p) => {
+    if (!p || typeof p !== 'object' || !(p.clusterId || p.id)) return false;
+    const st = p.status || 'pending';
+    return st === 'pending' || st === 'leased';
+  });
+
+  if (validClusters.length === 0) {
+    return {
+      newPendingClusters: [],
+      pendingClusterMerges: [],
+      eventSourceAttachments: [],
+      stats: {
+        inputClusters: 0,
+        absorbedIntoCuratedCount: 0,
+        mergedIntoPendingCount: 0,
+        newlyQueuedCount: 0,
+      },
+    };
+  }
+
+  // Extract multi-view features & exact match keys for all records
+  const clusterMeta = validClusters.map((cluster) => ({
+    cluster,
+    ...collectRecordKeysAndViews(cluster),
+  }));
+
+  const curatedEntries = validCurated.map((event) => {
+    const eventId = event.id || event.eventId;
+    const existingSources = (Array.isArray(event.sources) ? event.sources : [])
+      .map((s) => normalizeCompactSource(s, event.publishedAt || nowIso))
+      .filter(Boolean);
+    const knownSourceKeys = new Set(existingSources.map(getSourceIdentityKey));
+    const knownUrlSet = new Set(
+      existingSources.map((s) => s.canonicalUrl || canonicalizeUrl(s.url || '')).filter(Boolean)
+    );
+    return {
+      eventId,
+      event,
+      knownSourceKeys,
+      knownUrlSet,
+      ...collectRecordKeysAndViews(event),
+    };
+  });
+
+  const pendingEntries = validPending.map((existing) => {
+    const clusterId = existing.clusterId || existing.id;
+    const status = existing.status || 'pending';
+    const workingSources = (Array.isArray(existing.sources) ? existing.sources : [])
+      .map((s) => normalizeCompactSource(s, existing.publishedAt || nowIso))
+      .filter(Boolean);
+    return {
+      clusterId,
+      status,
+      existing,
+      workingSources,
+      workingBoostSignals: [
+        ...new Set(Array.isArray(existing.boostSignals) ? existing.boostSignals : []),
+      ],
+      workingRawItemIds: [
+        ...new Set(Array.isArray(existing.rawItemIds) ? existing.rawItemIds : []),
+      ],
+      workingPublishedAt: existing.publishedAt || nowIso,
+      workingAlgoScore: Number(existing.algoScore || 0),
+      addedSourcesTotal: 0,
+      mergedFromClusterIds: [],
+      dirty: false,
+      ...collectRecordKeysAndViews(existing),
+    };
+  });
+
+  // Build shared IDF table across all feature views
+  const allViews = [];
+  for (const m of clusterMeta) allViews.push(...m.views);
+  for (const e of curatedEntries) allViews.push(...e.views);
+  for (const p of pendingEntries) allViews.push(...p.views);
+
+  const docFreq = new Map();
+  for (const feat of allViews) {
+    for (const tok of feat.tokens) {
+      docFreq.set(tok, (docFreq.get(tok) || 0) + 1);
+    }
+  }
+  const totalViews = Math.max(1, allViews.length);
+  const idfMap = new Map();
+  for (const [tok, df] of docFreq.entries()) {
+    idfMap.set(tok, Math.log(1 + totalViews / (1 + df)) + 1);
+  }
+
+  const eventSourceAttachments = [];
+  const newPendingClusters = [];
+  let absorbedIntoCuratedCount = 0;
+  let mergedIntoPendingCount = 0;
+
+  for (const itemMeta of clusterMeta) {
+    const { cluster, urlSet, titleFpSet, views } = itemMeta;
+    const incomingScore = Number(cluster.algoScore || 0);
+    const incomingSources = (Array.isArray(cluster.sources) ? cluster.sources : [])
+      .map((s) => normalizeCompactSource(s, cluster.publishedAt || nowIso))
+      .filter(Boolean);
+
+    // -----------------------------------------------------------------------
+    // Stage 1: 24h Curated Event Absorption (ZERO AGY quota)
+    // -----------------------------------------------------------------------
+    let bestCurated = null;
+    let bestCuratedSim = -1;
+
+    for (const entry of curatedEntries) {
+      const existingScore = Number(
+        entry.event.importanceScore ?? entry.event.algoScore ?? 0
+      );
+      if (incomingScore >= existingScore + ESCALATION_SCORE_DELTA) {
+        continue; // Major escalation should not be silently absorbed
+      }
+
+      const exactOverlap =
+        hasSetOverlap(urlSet, entry.urlSet) || hasSetOverlap(titleFpSet, entry.titleFpSet);
+      const sameDomain =
+        Boolean(cluster.domain) && cluster.domain === entry.event.domain;
+      const threshold = sameDomain
+        ? CURATED_ABSORB_THRESHOLD_SAME_DOMAIN
+        : CURATED_ABSORB_THRESHOLD_CROSS_DOMAIN;
+
+      const sim = exactOverlap
+        ? 1.0
+        : computeMaxViewSimilarity(views, entry.views, idfMap);
+
+      if ((exactOverlap || sim >= threshold) && sim > bestCuratedSim) {
+        bestCuratedSim = sim;
+        bestCurated = entry;
+      }
+    }
+
+    if (bestCurated) {
+      const addedSources = [];
+      for (const src of incomingSources) {
+        const sKey = getSourceIdentityKey(src);
+        const sUrl = src.canonicalUrl || canonicalizeUrl(src.url || '');
+        if (bestCurated.knownSourceKeys.has(sKey) || (sUrl && bestCurated.knownUrlSet.has(sUrl))) {
+          continue;
+        }
+        bestCurated.knownSourceKeys.add(sKey);
+        if (sUrl) {
+          bestCurated.knownUrlSet.add(sUrl);
+          bestCurated.urlSet.add(sUrl);
+        }
+        if (src.title) {
+          bestCurated.titleFpSet.add(titleFingerprint(src.title));
+        }
+        addedSources.push(src);
+      }
+
+      absorbedIntoCuratedCount += 1;
+      eventSourceAttachments.push({
+        eventId: bestCurated.eventId,
+        addedSources,
+        clusterId: cluster.clusterId || cluster.id || null,
+      });
+      continue;
+    }
+
+    // -----------------------------------------------------------------------
+    // Stage 2: Cross-Tick Pending Cluster Merge (prefer `pending` over `leased`)
+    // -----------------------------------------------------------------------
+    const findBestPendingMatch = (targetStatus) => {
+      let best = null;
+      let bestSim = -1;
+      for (const entry of pendingEntries) {
+        if (entry.status !== targetStatus) continue;
+        const exactOverlap =
+          hasSetOverlap(urlSet, entry.urlSet) || hasSetOverlap(titleFpSet, entry.titleFpSet);
+        const sameDomain =
+          Boolean(cluster.domain) && cluster.domain === entry.existing.domain;
+        const threshold = sameDomain
+          ? PENDING_MERGE_THRESHOLD_SAME_DOMAIN
+          : PENDING_MERGE_THRESHOLD_CROSS_DOMAIN;
+
+        const sim = exactOverlap
+          ? 1.0
+          : computeMaxViewSimilarity(views, entry.views, idfMap);
+
+        if ((exactOverlap || sim >= threshold) && sim > bestSim) {
+          bestSim = sim;
+          best = entry;
+        }
+      }
+      return best;
+    };
+
+    const matchedPending =
+      findBestPendingMatch('pending') || findBestPendingMatch('leased');
+
+    if (matchedPending) {
+      const existingSourceKeys = new Set(
+        matchedPending.workingSources.map(getSourceIdentityKey)
+      );
+      const existingSourceUrls = new Set(
+        matchedPending.workingSources
+          .map((s) => s.canonicalUrl || canonicalizeUrl(s.url || ''))
+          .filter(Boolean)
+      );
+
+      let addedCount = 0;
+      for (const src of incomingSources) {
+        const sKey = getSourceIdentityKey(src);
+        const sUrl = src.canonicalUrl || canonicalizeUrl(src.url || '');
+        if (existingSourceKeys.has(sKey) || (sUrl && existingSourceUrls.has(sUrl))) {
+          continue;
+        }
+        existingSourceKeys.add(sKey);
+        if (sUrl) {
+          existingSourceUrls.add(sUrl);
+          matchedPending.urlSet.add(sUrl);
+        }
+        if (src.title) {
+          matchedPending.titleFpSet.add(titleFingerprint(src.title));
+        }
+        matchedPending.workingSources.push(src);
+        addedCount += 1;
+      }
+
+      // Sort merged sources by authority descending, then publishedAt descending, cap at 10
+      matchedPending.workingSources.sort((a, b) => {
+        const authDiff = Number(b.authorityWeight || 0.75) - Number(a.authorityWeight || 0.75);
+        if (authDiff !== 0) return authDiff;
+        return new Date(b.publishedAt || 0).getTime() - new Date(a.publishedAt || 0).getTime();
+      });
+      if (matchedPending.workingSources.length > MAX_MERGED_SOURCES) {
+        matchedPending.workingSources.length = MAX_MERGED_SOURCES;
+      }
+
+      for (const sig of Array.isArray(cluster.boostSignals) ? cluster.boostSignals : []) {
+        if (sig && !matchedPending.workingBoostSignals.includes(sig)) {
+          matchedPending.workingBoostSignals.push(sig);
+        }
+      }
+      for (const rid of Array.isArray(cluster.rawItemIds) ? cluster.rawItemIds : []) {
+        if (rid && !matchedPending.workingRawItemIds.includes(rid)) {
+          matchedPending.workingRawItemIds.push(rid);
+        }
+      }
+
+      const existingPubMs = new Date(matchedPending.workingPublishedAt || 0).getTime();
+      const incomingPubMs = new Date(cluster.publishedAt || 0).getTime();
+      const latestPublishedMs = Math.max(
+        Number.isFinite(existingPubMs) ? existingPubMs : 0,
+        Number.isFinite(incomingPubMs) ? incomingPubMs : 0
+      );
+      matchedPending.workingPublishedAt =
+        latestPublishedMs > 0 ? new Date(latestPublishedMs).toISOString() : nowIso;
+
+      // Also track incoming views for chained multi-cluster ticks
+      for (const v of views) {
+        if (matchedPending.views.length < 8) {
+          matchedPending.views.push(v);
+        }
+      }
+
+      matchedPending.workingAlgoScore = Math.max(
+        matchedPending.workingAlgoScore,
+        incomingScore
+      );
+      matchedPending.addedSourcesTotal += addedCount;
+      if (cluster.clusterId || cluster.id) {
+        matchedPending.mergedFromClusterIds.push(cluster.clusterId || cluster.id);
+      }
+      matchedPending.dirty = true;
+      mergedIntoPendingCount += 1;
+      continue;
+    }
+
+    // -----------------------------------------------------------------------
+    // Stage 3: Genuinely brand-new story -> queue as new pending cluster
+    // -----------------------------------------------------------------------
+    newPendingClusters.push(cluster);
+  }
+
+  // Finalize pendingClusterMerges with recomputed algoScore & bilingual fallback text
+  const pendingClusterMerges = [];
+  for (const entry of pendingEntries) {
+    if (!entry.dirty) continue;
+
+    const mergedSources = entry.workingSources;
+    const distinctSourceIds = new Set(mergedSources.map(getSourceIdentityKey));
+    const maxAuthority =
+      mergedSources.length > 0
+        ? Math.max(...mergedSources.map((s) => Number(s.authorityWeight || 0.75)))
+        : 0.75;
+    const boostDelta = estimateBoostDeltaFromSignals(entry.workingBoostSignals);
+    const latestPublishedMs = new Date(entry.workingPublishedAt || nowIso).getTime();
+
+    const recomputedScore = computeAlgoScore({
+      maxAuthority,
+      distinctSourceCount: Math.max(1, distinctSourceIds.size),
+      boostDelta,
+      latestPublishedMs: Number.isFinite(latestPublishedMs) ? latestPublishedMs : nowMs,
+      nowMs,
+    });
+    const algoScore = Math.round(Math.max(recomputedScore, entry.workingAlgoScore) * 10) / 10;
+
+    const leadSource = mergedSources[0];
+    const domain = entry.existing.domain || 'tech_ai';
+    const leadTitle = entry.existing.leadTitle || leadSource?.title || '';
+    const leadSnippet = truncateText(
+      entry.existing.leadSnippet || leadSource?.snippet || '',
+      MAX_SNIPPET_LENGTH
+    );
+    const { algoTitle, algoSummary } = buildBilingualAlgoText({
+      domain,
+      leadTitle,
+      leadSnippet,
+      sources: mergedSources,
+      boostSignals: entry.workingBoostSignals,
+    });
+
+    pendingClusterMerges.push({
+      clusterId: entry.clusterId,
+      targetStatus: entry.status,
+      mergedSources,
+      addedSourcesCount: entry.addedSourcesTotal,
+      boostSignals: entry.workingBoostSignals,
+      rawItemIds: entry.workingRawItemIds,
+      algoScore,
+      algoTitle,
+      algoSummary,
+      fastTrackBreaking: algoScore >= 8.5,
+      publishedAt: entry.workingPublishedAt,
+      sourceCount: mergedSources.length,
+      mergedFromClusterIds: entry.mergedFromClusterIds,
+    });
+  }
+
+  return {
+    newPendingClusters,
+    pendingClusterMerges,
+    eventSourceAttachments,
+    stats: {
+      inputClusters: validClusters.length,
+      absorbedIntoCuratedCount,
+      mergedIntoPendingCount,
+      newlyQueuedCount: newPendingClusters.length,
     },
   };
 }

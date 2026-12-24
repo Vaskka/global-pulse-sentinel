@@ -615,4 +615,389 @@ describe('orchestrator & AGY bridge end-to-end 7x24 lifecycle', () => {
     expect(blueDigestCall.receiveId).toBe('oc_intel_room_99');
     expect(JSON.stringify(blueDigestCall.card)).toContain('官方 SDK 实测');
   });
+
+  describe('AGY 30-min automation idempotency & cross-tick semantic deduplication', () => {
+    it('1) enforces atomic batch claim / lease lock, prevents concurrent double-spend, reclaims after lease TTL, and keeps ?dryRun=1 non-claiming', async () => {
+      const h = await startHarness();
+      activeHarnesses.push(h);
+
+      const t0 = new Date('2026-12-24T10:00:00+08:00');
+      await h.store.savePendingClusters([
+        {
+          id: 'clu-lease-1',
+          clusterId: 'clu-lease-1',
+          status: 'pending',
+          domain: 'tech_ai',
+          algoTitle: 'DeepMind unveils reasoning breakthrough',
+          algoSummary: 'Major milestone in reasoning.',
+          algoScore: 8.2,
+          fastTrackBreaking: false,
+          sources: [{ sourceName: 'DeepMind', title: 'Reasoning', url: 'https://deepmind.google/1' }],
+          createdAt: t0.toISOString(),
+          dateKey: '2026-12-24',
+        },
+        {
+          id: 'clu-lease-2',
+          clusterId: 'clu-lease-2',
+          status: 'pending',
+          domain: 'science',
+          algoTitle: 'CERN reports novel particle signal',
+          algoSummary: 'New LHC anomaly reported.',
+          algoScore: 7.7,
+          fastTrackBreaking: false,
+          sources: [{ sourceName: 'CERN', title: 'LHC anomaly', url: 'https://cern.ch/1' }],
+          createdAt: t0.toISOString(),
+          dateKey: '2026-12-24',
+        },
+      ]);
+
+      // dryRun=1 via HTTP route MUST NOT claim or lease clusters
+      const dryRes = await fetch(
+        `${h.baseUrl}/api/worker/pending-batches?dryRun=1&now=${encodeURIComponent(t0.toISOString())}`,
+        { headers: { Authorization: 'Bearer test-worker-token-beta' } }
+      );
+      expect(dryRes.status).toBe(200);
+      const dryBody = await dryRes.json();
+      expect(dryBody.dryRun).toBe(true);
+      expect(dryBody.batchId).toBeNull();
+      expect(dryBody.clusters).toHaveLength(2);
+      expect(await h.store.getPendingClusters({ status: 'pending' })).toHaveLength(2);
+      expect(await h.store.getPendingClusters({ status: 'leased' })).toHaveLength(0);
+
+      // Worker A claims batch at t0
+      const workerA = await h.agyBridge.getPendingBatches({ now: t0, leaseMinutes: 12 });
+      expect(workerA.batchId).toMatch(/^batch_/);
+      expect(workerA.leaseExpiresAt).toBeTruthy();
+      expect(workerA.shouldRunLlm).toBe(true);
+      expect(workerA.clusters).toHaveLength(2);
+
+      // Concurrent Worker B calls 10 seconds later -> gets 0 clusters and shouldRunLlm: false (zero double-spend!)
+      const t10s = new Date(t0.getTime() + 10_000);
+      const workerB = await h.agyBridge.getPendingBatches({ now: t10s, leaseMinutes: 12 });
+      expect(workerB.clusters).toHaveLength(0);
+      expect(workerB.shouldRunLlm).toBe(false);
+      expect(workerB.batchId).toBeNull();
+
+      // After 12m lease TTL expires without submission (t0 + 13m), Worker C reclaims automatically
+      const t13m = new Date(t0.getTime() + 13 * 60_000);
+      const workerC = await h.agyBridge.getPendingBatches({ now: t13m, leaseMinutes: 12 });
+      expect(workerC.batchId).toMatch(/^batch_/);
+      expect(workerC.batchId).not.toBe(workerA.batchId);
+      expect(workerC.shouldRunLlm).toBe(true);
+      expect(workerC.clusters).toHaveLength(2);
+    });
+
+    it('2 & 3) merges cross-tick multi-outlet coverage into existing pending cluster AND absorbs 24h follow-up into curated event with 0 AGY quota', async () => {
+      let currentBatchItems = [];
+      const h = await startHarness({
+        fetchDueSourcesImpl: async () => ({
+          items: currentBatchItems,
+          sourceUpdates: [],
+          stats: { due: 1, fetched: 1, failed: 0 },
+        }),
+      });
+      activeHarnesses.push(h);
+
+      const t1 = new Date('2026-12-24T10:00:00+08:00');
+      const t2 = new Date('2026-12-24T10:05:00+08:00');
+      const t3 = new Date('2026-12-24T11:05:00+08:00');
+
+      // Tick 1: Reuters Fed 50bps cut -> 1 pending cluster
+      currentBatchItems = [
+        {
+          rawId: 'fed-tick1-reuters',
+          sourceId: 'reuters_world',
+          sourceName: 'Reuters',
+          domain: 'macro_finance',
+          title: 'Federal Reserve cuts interest rates by 50bps in emergency policy decision',
+          url: 'https://reuters.com/markets/fed-50bps-cut-2026',
+          snippet: 'The Federal Reserve slashed rates by 50 basis points in an unscheduled decision.',
+          publishedAt: t1.toISOString(),
+          authorityWeight: 0.96,
+        },
+      ];
+      const tick1Res = await h.orchestrator.runTick({ now: t1, forceFetch: true, trigger: 'cron' });
+      expect(tick1Res.stats.newlyQueuedCount).toBe(1);
+      expect(tick1Res.stats.mergedIntoPendingCount).toBe(0);
+      expect(await h.store.getPendingClusters({ status: 'pending' })).toHaveLength(1);
+
+      // Tick 2 (5 min later): BBC covers same Fed 50bps cut -> merged into the SAME pending cluster
+      currentBatchItems = [
+        {
+          rawId: 'fed-tick2-bbc',
+          sourceId: 'bbc_world',
+          sourceName: 'BBC World',
+          domain: 'macro_finance',
+          title: 'Federal Reserve 50 basis points interest rate cut rattles global bond markets',
+          url: 'https://bbc.co.uk/news/business-fed-50-basis-points-cut',
+          snippet: 'Global yields plunged after the Federal Reserve delivered an emergency 50bps rate cut.',
+          publishedAt: t2.toISOString(),
+          authorityWeight: 0.92,
+        },
+      ];
+      const tick2Res = await h.orchestrator.runTick({ now: t2, forceFetch: true, trigger: 'cron' });
+      expect(tick2Res.stats.mergedIntoPendingCount).toBe(1);
+      expect(tick2Res.stats.newlyQueuedCount).toBe(0);
+
+      const pendingAfterTick2 = await h.store.getPendingClusters({ status: 'pending' });
+      expect(pendingAfterTick2).toHaveLength(1);
+      expect(pendingAfterTick2[0].sources).toHaveLength(2);
+
+      // AGY claims and curates the merged Fed cluster into `events`
+      const claimed = await h.agyBridge.getPendingBatches({ now: new Date('2026-12-24T10:15:00+08:00') });
+      expect(claimed.clusters).toHaveLength(1);
+      const submitRes = await h.agyBridge.submitResults(
+        {
+          batchId: claimed.batchId,
+          events: [
+            {
+              clusterIds: [claimed.clusters[0].id],
+              domain: 'macro_finance',
+              titleZh: '美联储紧急降息 50 个基点震撼全球债市',
+              summaryZh: '美联储宣布紧急下调基准利率 50 个基点以缓释流动性紧张。',
+              importanceScore: 9.2,
+              tags: ['美联储', '降息'],
+              isBreaking: true,
+            },
+          ],
+        },
+        { now: new Date('2026-12-24T10:16:00+08:00') }
+      );
+      expect(submitRes.curatedCount).toBe(1);
+      const curatedEventId = submitRes.events[0].id;
+
+      // Tick 3 (1 hour later): Guardian follow-up on same Fed 50bps cut -> absorbed into curated event (0 AGY quota!)
+      currentBatchItems = [
+        {
+          rawId: 'fed-tick3-guardian',
+          sourceId: 'guardian_world',
+          sourceName: 'The Guardian',
+          domain: 'macro_finance',
+          title: 'Markets surge worldwide after Federal Reserve emergency 50bps interest rate cut',
+          url: 'https://theguardian.com/business/2026/dec/24/fed-emergency-50bps-rate-cut',
+          snippet: 'Equities rallied following the Federal Reserve 50 basis points interest rate cut.',
+          publishedAt: t3.toISOString(),
+          authorityWeight: 0.9,
+        },
+      ];
+      const tick3Res = await h.orchestrator.runTick({ now: t3, forceFetch: true, trigger: 'cron' });
+      expect(tick3Res.stats.absorbedIntoCuratedCount).toBe(1);
+      expect(tick3Res.stats.newlyQueuedCount).toBe(0);
+      expect(await h.store.getPendingClusters({ status: ['pending', 'leased'] })).toHaveLength(0);
+
+      const updatedEvent = await h.store.getEvent(curatedEventId);
+      expect(updatedEvent.sources).toHaveLength(3);
+      expect(updatedEvent.sources.some((s) => s.sourceName === 'The Guardian')).toBe(true);
+    });
+
+    it('4) prevents duplicate needsDigestOverview synthesis within the same digest window', async () => {
+      const h = await startHarness();
+      activeHarnesses.push(h);
+
+      await h.store.upsertEvents([
+        {
+          id: 'evt-morning-seed',
+          domain: 'tech_ai',
+          titleZh: '前沿模型发布测试事件',
+          summaryZh: '用于早报全球核心脉络综述。',
+          importanceScore: 8.1,
+          curatedBy: 'agy',
+          createdAt: '2026-12-24T07:00:00+08:00',
+          publishedAt: '2026-12-24T07:00:00+08:00',
+          dateKey: '2026-12-24',
+        },
+      ]);
+
+      // At 07:30 UTC+8 (30m before 08:00 morning digest): needsDigestOverview === true
+      const t0730 = new Date('2026-12-24T07:30:00+08:00');
+      const batch1 = await h.agyBridge.getPendingBatches({ now: t0730 });
+      expect(batch1.needsDigestOverview).toBe(true);
+      expect(batch1.targetPeriodKey).toBe('2026-12-24-morning');
+      expect(batch1.targetDigestSlot).toBe('morning');
+      expect(batch1.shouldRunLlm).toBe(true);
+      expect(batch1.recentEvents.length).toBeGreaterThanOrEqual(1);
+
+      // Submit digestOverviewZh for 2026-12-24-morning
+      await h.agyBridge.submitResults(
+        {
+          batchId: batch1.batchId,
+          targetDigestSlot: batch1.targetDigestSlot,
+          targetPeriodKey: batch1.targetPeriodKey,
+          events: [],
+          digestOverviewZh: '今日早报全球核心脉络：前沿推理模型迭代与宏观政策转向成为焦点。',
+        },
+        { now: new Date('2026-12-24T07:31:00+08:00') }
+      );
+
+      // At 07:50 UTC+8 (still before 08:00 digest): needsDigestOverview MUST be false & recentEvents empty!
+      const t0750 = new Date('2026-12-24T07:50:00+08:00');
+      const batch2 = await h.agyBridge.getPendingBatches({ now: t0750 });
+      expect(batch2.needsDigestOverview).toBe(false);
+      expect(batch2.recentEvents).toEqual([]);
+      expect(batch2.shouldRunLlm).toBe(false);
+    });
+
+    it('5) marks omitted clusters discarded_by_agy (no infinite retry loop), enforces batchId replay idempotency, and releases lease on reportStatus(batchId)', async () => {
+      const h = await startHarness();
+      activeHarnesses.push(h);
+
+      const t0 = new Date('2026-12-24T14:00:00+08:00');
+      await h.store.savePendingClusters([
+        {
+          id: 'clu-keep-1',
+          clusterId: 'clu-keep-1',
+          status: 'pending',
+          domain: 'tech_ai',
+          algoTitle: 'Important AI launch 1',
+          algoSummary: 'Summary 1',
+          algoScore: 8.7,
+          fastTrackBreaking: true,
+          sources: [{ sourceName: 'OpenAI', url: 'https://openai.com/k1' }],
+          createdAt: t0.toISOString(),
+          dateKey: '2026-12-24',
+        },
+        {
+          id: 'clu-keep-2',
+          clusterId: 'clu-keep-2',
+          status: 'pending',
+          domain: 'science',
+          algoTitle: 'Important Science paper 2',
+          algoSummary: 'Summary 2',
+          algoScore: 7.9,
+          fastTrackBreaking: false,
+          sources: [{ sourceName: 'Nature', url: 'https://nature.com/k2' }],
+          createdAt: t0.toISOString(),
+          dateKey: '2026-12-24',
+        },
+        {
+          id: 'clu-drop-3',
+          clusterId: 'clu-drop-3',
+          status: 'pending',
+          domain: 'geopolitics',
+          algoTitle: 'Low value routine diplomatic press note',
+          algoSummary: 'Minor routine statement.',
+          algoScore: 5.2,
+          fastTrackBreaking: false,
+          sources: [{ sourceName: 'Wire', url: 'https://wire.example.com/d3' }],
+          createdAt: t0.toISOString(),
+          dateKey: '2026-12-24',
+        },
+      ]);
+
+      // Claim 3 clusters in batchId
+      const claimed = await h.agyBridge.getPendingBatches({ now: t0 });
+      expect(claimed.clusters).toHaveLength(3);
+      expect(claimed.batchId).toMatch(/^batch_/);
+
+      // Submit ONLY 2 events (omitting clu-drop-3) via HTTP POST /api/worker/submit-results
+      const submitPayload = {
+        batchId: claimed.batchId,
+        events: [
+          {
+            clusterIds: ['clu-keep-1'],
+            domain: 'tech_ai',
+            titleZh: '重要 AI 发布一',
+            summaryZh: '核心事实一。',
+            importanceScore: 8.8,
+            tags: ['AI'],
+            isBreaking: true,
+          },
+          {
+            clusterIds: ['clu-keep-2'],
+            domain: 'science',
+            titleZh: '重要科学突破二',
+            summaryZh: '核心事实二。',
+            importanceScore: 7.9,
+            tags: ['科学'],
+            isBreaking: false,
+          },
+        ],
+        digestOverviewZh: null,
+      };
+
+      const firstRes = await fetch(`${h.baseUrl}/api/worker/submit-results`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer test-worker-token-beta',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(submitPayload),
+      });
+      expect(firstRes.status).toBe(200);
+      const firstBody = await firstRes.json();
+      expect(firstBody.idempotentReplay).toBe(false);
+      expect(firstBody.curatedCount).toBe(2);
+      expect(firstBody.discardedClusterCount).toBe(1);
+
+      // Verify omitted cluster is marked discarded_by_agy and NEVER re-appears in pending batches
+      const discarded = await h.store.getPendingClusters({ status: 'discarded_by_agy' });
+      expect(discarded.map((c) => c.id)).toEqual(['clu-drop-3']);
+      const nextBatch = await h.agyBridge.getPendingBatches({ now: new Date(t0.getTime() + 60_000) });
+      expect(nextBatch.clusters).toHaveLength(0);
+      expect(nextBatch.shouldRunLlm).toBe(false);
+
+      const cardsCountBeforeReplay = h.sentCards.length;
+      const eventsCountBeforeReplay = (await h.store.getAllEvents()).length;
+
+      // Replaying the EXACT same submit-results with same batchId -> idempotentReplay: true, 0 writes/alerts!
+      const replayRes = await fetch(`${h.baseUrl}/api/worker/submit-results`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer test-worker-token-beta',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(submitPayload),
+      });
+      expect(replayRes.status).toBe(200);
+      const replayBody = await replayRes.json();
+      expect(replayBody.ok).toBe(true);
+      expect(replayBody.idempotentReplay).toBe(true);
+      expect(replayBody.curatedCount).toBe(0);
+      expect(h.sentCards.length).toBe(cardsCountBeforeReplay);
+      expect((await h.store.getAllEvents()).length).toBe(eventsCountBeforeReplay);
+
+      // Early lease release via POST /api/worker/report-status with batchId on transient error
+      const tErr = new Date('2026-12-24T15:00:00+08:00');
+      await h.store.savePendingClusters([
+        {
+          id: 'clu-err-release-1',
+          clusterId: 'clu-err-release-1',
+          status: 'pending',
+          domain: 'science',
+          algoTitle: 'Transient error lease release check',
+          algoSummary: 'Non-breaking cluster to verify immediate release on worker error.',
+          algoScore: 7.2,
+          fastTrackBreaking: false,
+          sources: [{ sourceName: 'Nature', url: 'https://nature.com/err1' }],
+          createdAt: tErr.toISOString(),
+          dateKey: '2026-12-24',
+        },
+      ]);
+
+      const errClaim = await h.agyBridge.getPendingBatches({ now: tErr });
+      expect(errClaim.clusters).toHaveLength(1);
+      expect(await h.store.getPendingClusters({ status: 'leased' })).toHaveLength(1);
+
+      const reportRes = await fetch(`${h.baseUrl}/api/worker/report-status`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer test-worker-token-beta',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          status: 'error',
+          message: 'Transient AGY CLI parse error',
+          batchId: errClaim.batchId,
+        }),
+      });
+      expect(reportRes.status).toBe(200);
+      const reportBody = await reportRes.json();
+      expect(reportBody.releasedClusterCount).toBe(1);
+
+      // Lease was immediately released back to pending so another worker can pick it up without waiting 12m!
+      expect(await h.store.getPendingClusters({ status: 'leased' })).toHaveLength(0);
+      const pendingReclaimed = await h.store.getPendingClusters({ status: 'pending' });
+      expect(pendingReclaimed.map((c) => c.id)).toEqual(['clu-err-release-1']);
+    });
+  });
 });

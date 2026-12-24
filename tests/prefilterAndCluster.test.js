@@ -4,6 +4,7 @@ import {
   titleFingerprint,
   evaluateItemFilters,
   processRawItems,
+  reconcileClustersAgainstHistory,
 } from '../src/server/ingestion/prefilterAndCluster.js';
 import {
   DEFAULT_FILTER_RULES,
@@ -469,5 +470,129 @@ describe('fetcher multi-format parsing, conditional 304, and exponential backoff
     expect(updFail.consecutiveFailures).toBe(4);
     expect(updFail.backoffUntil).toBeTruthy();
     expect(Date.parse(updFail.backoffUntil)).toBeGreaterThan(now.getTime());
+  });
+});
+
+describe('reconcileClustersAgainstHistory (cross-tick dedup & 24h curated absorption)', () => {
+  it('merges cross-tick follow-up outlet coverage into existing pending cluster and absorbs follow-up into 24h curated events with zero AGY quota', () => {
+    const t1 = new Date('2026-12-24T10:00:00+08:00');
+    const t2 = new Date('2026-12-24T10:05:00+08:00');
+
+    // Tick 1: Reuters Fed 50bps cut -> 1 pending cluster
+    const tick1 = processRawItems({
+      items: [
+        {
+          rawId: 'fed-reuters-1',
+          sourceId: 'reuters_world',
+          sourceName: 'Reuters',
+          domain: 'macro_finance',
+          title: 'Federal Reserve cuts interest rates by 50bps in surprise emergency decision',
+          url: 'https://reuters.com/markets/fed-cuts-50bps-2026',
+          snippet: 'Federal Reserve announces surprise 50 basis points rate cut amid liquidity tightening.',
+          publishedAt: t1.toISOString(),
+          authorityWeight: 0.96,
+        },
+      ],
+      dedupIndex: {},
+      rules: DEFAULT_FILTER_RULES,
+      now: t1,
+    });
+    expect(tick1.clusters).toHaveLength(1);
+
+    // Tick 2 (5 min later): BBC covers same Fed 50bps cut + brand new CERN physics story
+    const tick2 = processRawItems({
+      items: [
+        {
+          rawId: 'fed-bbc-2',
+          sourceId: 'bbc_world',
+          sourceName: 'BBC World',
+          domain: 'macro_finance',
+          title: 'Federal Reserve 50 basis points interest rate cut shocks global bond markets',
+          url: 'https://bbc.co.uk/news/world-fed-50-basis-points-cut',
+          snippet: 'The Federal Reserve delivered a surprise 50bps interest rate cut today.',
+          publishedAt: t2.toISOString(),
+          authorityWeight: 0.92,
+        },
+        {
+          rawId: 'cern-new-1',
+          sourceId: 'nature_news',
+          sourceName: 'Nature',
+          domain: 'science',
+          title: 'CERN announces novel dark matter detector milestone at Large Hadron Collider',
+          url: 'https://nature.com/articles/cern-dark-matter-2026',
+          snippet: 'CERN collaboration reports major sensitivity leap in dark matter search.',
+          publishedAt: t2.toISOString(),
+          authorityWeight: 0.98,
+        },
+      ],
+      dedupIndex: tick1.updatedDedupIndex,
+      rules: DEFAULT_FILTER_RULES,
+      now: t2,
+    });
+
+    const reconciledPending = reconcileClustersAgainstHistory({
+      clusters: tick2.clusters,
+      existingPendingClusters: tick1.clusters,
+      recentCuratedEvents: [],
+      now: t2,
+    });
+
+    expect(reconciledPending.stats.mergedIntoPendingCount).toBe(1);
+    expect(reconciledPending.stats.newlyQueuedCount).toBe(1);
+    expect(reconciledPending.pendingClusterMerges).toHaveLength(1);
+    expect(reconciledPending.pendingClusterMerges[0].clusterId).toBe(tick1.clusters[0].clusterId);
+    expect(reconciledPending.pendingClusterMerges[0].mergedSources).toHaveLength(2);
+    expect(reconciledPending.pendingClusterMerges[0].algoScore).toBeGreaterThanOrEqual(
+      tick1.clusters[0].algoScore
+    );
+    expect(reconciledPending.newPendingClusters).toHaveLength(1);
+    expect(reconciledPending.newPendingClusters[0].domain).toBe('science');
+
+    // Stage 1: Curated event absorption (Chinese titleZh + English sources[]) absorbs Guardian follow-up
+    const t3 = new Date('2026-12-24T11:05:00+08:00');
+    const curatedFedEvent = {
+      id: 'evt-fed-curated-1',
+      domain: 'macro_finance',
+      titleZh: '美联储意外宣布紧急降息 50 个基点震撼全球债市',
+      algoTitle: tick1.clusters[0].algoTitle,
+      importanceScore: 9.0,
+      sources: reconciledPending.pendingClusterMerges[0].mergedSources,
+    };
+
+    const tick3 = processRawItems({
+      items: [
+        {
+          rawId: 'fed-guardian-3',
+          sourceId: 'guardian_world',
+          sourceName: 'The Guardian',
+          domain: 'macro_finance',
+          title: 'Global markets rally after Federal Reserve surprise 50bps interest rate cut',
+          url: 'https://theguardian.com/business/2026/dec/24/fed-50bps-interest-rate-cut',
+          snippet: 'Bond yields plunge after Federal Reserve cuts benchmark rate by 50 basis points.',
+          publishedAt: t3.toISOString(),
+          authorityWeight: 0.9,
+        },
+      ],
+      dedupIndex: tick2.updatedDedupIndex,
+      rules: DEFAULT_FILTER_RULES,
+      now: t3,
+    });
+
+    const reconciledCurated = reconcileClustersAgainstHistory({
+      clusters: tick3.clusters,
+      existingPendingClusters: [],
+      recentCuratedEvents: [curatedFedEvent],
+      now: t3,
+    });
+
+    expect(reconciledCurated.stats.absorbedIntoCuratedCount).toBe(1);
+    expect(reconciledCurated.stats.newlyQueuedCount).toBe(0);
+    expect(reconciledCurated.newPendingClusters).toHaveLength(0);
+    expect(reconciledCurated.eventSourceAttachments).toHaveLength(1);
+    expect(reconciledCurated.eventSourceAttachments[0].eventId).toBe('evt-fed-curated-1');
+    expect(reconciledCurated.eventSourceAttachments[0].addedSources).toHaveLength(1);
+    expect(reconciledCurated.eventSourceAttachments[0].addedSources[0].sourceName).toBe(
+      'The Guardian'
+    );
   });
 });

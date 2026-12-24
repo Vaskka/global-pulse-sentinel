@@ -96,12 +96,53 @@ export function createAgyBridge({
     return { sent: true, response };
   }
 
-  async function detectDigestOverviewTarget(now, settings) {
+  const CLAIM_LOCK_ID = 'worker_claim_lock';
+  const CLAIM_LOCK_TTL_MS = 15 * 1000;
+  const MAX_COMPLETED_BATCH_IDS = 50;
+
+  async function reclaimExpiredLeases(now = new Date()) {
+    const nowDate = now instanceof Date ? now : new Date(now);
+    const nowMs = nowDate.getTime();
+
+    const leasedClusters = await store.getPendingClusters({ status: 'leased', limit: 200 });
+    const expiredIds = leasedClusters
+      .filter((c) => {
+        const expMs = Date.parse(c.leaseExpiresAt || '');
+        return !Number.isFinite(expMs) || expMs <= nowMs;
+      })
+      .map((c) => c.id);
+
+    if (expiredIds.length > 0) {
+      await store.updatePendingClusters(expiredIds, {
+        status: 'pending',
+        leaseBatchId: null,
+        leasedAt: null,
+        leaseExpiresAt: null,
+      });
+    }
+
+    const health = await store.getAgyHealth();
+    const activeBatches = Array.isArray(health.activeBatches) ? health.activeBatches : [];
+    const unexpiredBatches = activeBatches.filter((b) => {
+      const expMs = Date.parse(b?.leaseExpiresAt || '');
+      return Number.isFinite(expMs) && expMs > nowMs;
+    });
+
+    if (unexpiredBatches.length !== activeBatches.length) {
+      await store.saveAgyHealth({ activeBatches: unexpiredBatches });
+    }
+
+    return { reclaimedCount: expiredIds.length, reclaimedIds: expiredIds };
+  }
+
+  async function detectDigestOverviewTarget(now, settings, prevHealth = null) {
+    const nowDate = now instanceof Date ? now : new Date(now);
+    const nowMs = nowDate.getTime();
     const timeZone = settings.timeZone || 'Asia/Shanghai';
     const morningTime = settings.morningTime || '08:00';
     const eveningTime = settings.eveningTime || '20:00';
 
-    const active = getActiveDigestSlot(now, {
+    const active = getActiveDigestSlot(nowDate, {
       timeZone,
       morningTime,
       eveningTime,
@@ -112,7 +153,7 @@ export function createAgyBridge({
     if (active) {
       candidate = active;
     } else {
-      const zoned = getZonedParts(now, timeZone);
+      const zoned = getZonedParts(nowDate, timeZone);
       const morningMin = parseHHMMToMinutes(morningTime, 480);
       const eveningMin = parseHHMMToMinutes(eveningTime, 1200);
       if (isApproachingMinutes(zoned.minutesOfDay, morningMin, 35)) {
@@ -133,6 +174,36 @@ export function createAgyBridge({
     if (!candidate) return null;
     const existing = await store.getDigestByPeriodKey(candidate.periodKey);
     if (existing) return null;
+
+    // Prevent duplicate digestOverviewZh generation if a fresh overview for this periodKey already exists
+    const pendingOverview = prevHealth?.pendingOverview;
+    if (
+      pendingOverview &&
+      typeof pendingOverview.overviewZh === 'string' &&
+      pendingOverview.overviewZh.trim()
+    ) {
+      const generatedMs = Date.parse(pendingOverview.generatedAt || '');
+      const ageMs = nowMs - generatedMs;
+      const matchesPeriod =
+        pendingOverview.periodKey === candidate.periodKey ||
+        (!pendingOverview.periodKey && pendingOverview.slot === candidate.slot);
+      if (matchesPeriod && Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= 90 * 60 * 1000) {
+        return null;
+      }
+    }
+
+    // Prevent concurrent workers from synthesizing the same digest overview simultaneously
+    const activeBatches = Array.isArray(prevHealth?.activeBatches) ? prevHealth.activeBatches : [];
+    const overviewAlreadyLeased = activeBatches.some((b) => {
+      const expMs = Date.parse(b?.leaseExpiresAt || '');
+      return (
+        b?.targetPeriodKey === candidate.periodKey &&
+        Number.isFinite(expMs) &&
+        expMs > nowMs
+      );
+    });
+    if (overviewAlreadyLeased) return null;
+
     return candidate;
   }
 
@@ -186,80 +257,163 @@ export function createAgyBridge({
     return { pushedCount, deferredCount, quiet, errors };
   }
 
-  async function getPendingBatches({ now = new Date(), maxClusters = 30 } = {}) {
+  async function getPendingBatches({
+    now = new Date(),
+    maxClusters = 30,
+    leaseMinutes = 12,
+    dryRun = false,
+  } = {}) {
     const nowDate = now instanceof Date ? now : new Date(now);
+    const nowMs = nowDate.getTime();
     const nowIso = nowDate.toISOString();
     const settings = await store.getSettings();
     const timeZone = settings.timeZone || 'Asia/Shanghai';
     const zoned = getZonedParts(nowDate, timeZone);
+    const breakingThreshold = Number(settings.breakingThreshold ?? 8.5);
 
-    await store.saveAgyHealth({ lastHeartbeatAt: nowIso });
-
-    const limit = Math.min(100, Math.max(1, Number(maxClusters || 30)));
-    const clusters = await store.getPendingClusters({ status: 'pending', limit });
-
-    const overviewTarget = await detectDigestOverviewTarget(nowDate, settings);
-    const needsDigestOverview = Boolean(overviewTarget);
-
-    let recentCuratedEvents = [];
-    if (needsDigestOverview) {
-      const sinceIso = new Date(nowDate.getTime() - 14 * 60 * 60 * 1000).toISOString();
-      const recent = await store.listEvents({
-        since: sinceIso,
-        limit: 40,
-        sort: 'score',
-      });
-      recentCuratedEvents = recent.map((e) => ({
-        id: e.id,
-        domain: e.domain,
-        titleZh: e.titleZh || e.algoTitle,
-        summaryZh: String(e.summaryZh || e.algoSummary || '').slice(0, 260),
-        importanceScore: e.importanceScore,
-        isBreaking: Boolean(e.isBreaking),
-        curatedBy: e.curatedBy,
-      }));
+    const lock = await store.acquireLock(CLAIM_LOCK_ID, CLAIM_LOCK_TTL_MS, nowDate);
+    if (!lock.acquired) {
+      return {
+        generatedAt: nowIso,
+        timeZone,
+        dateKey: zoned.dateKey,
+        batchId: null,
+        leaseExpiresAt: null,
+        dryRun: Boolean(dryRun),
+        shouldRunLlm: false,
+        lockContended: true,
+        pendingCount: 0,
+        clusters: [],
+        needsDigestOverview: false,
+        targetDigestSlot: null,
+        targetPeriodKey: null,
+        recentEvents: [],
+        recentCuratedEvents: [],
+        breakingThreshold,
+        domains: DOMAINS,
+        instructions: '批次认领锁忙碌，请稍后重试。',
+      };
     }
 
-    const compactClusters = clusters.map((c) => ({
-      id: c.id || c.clusterId,
-      clusterId: c.clusterId || c.id,
-      domain: c.domain,
-      algoScore: c.algoScore,
-      algoTitle: c.algoTitle,
-      algoSummary: c.algoSummary,
-      fastTrackBreaking: Boolean(c.fastTrackBreaking),
-      boostSignals: Array.isArray(c.boostSignals) ? c.boostSignals : [],
-      tags: Array.isArray(c.tags) ? c.tags : [],
-      publishedAt: c.publishedAt || c.createdAt,
-      createdAt: c.createdAt,
-      sourceCount: Array.isArray(c.sources) ? c.sources.length : 0,
-      sources: (c.sources || []).slice(0, 6).map((s) => ({
-        sourceId: s.sourceId,
-        sourceName: s.sourceName,
-        title: s.title,
-        url: s.canonicalUrl || s.url,
-        snippet: String(s.snippet || '').slice(0, 220),
-        publishedAt: s.publishedAt,
-        authorityWeight: s.authorityWeight,
-      })),
-    }));
+    try {
+      await reclaimExpiredLeases(nowDate);
+      const prevHealth = await store.getAgyHealth();
 
-    return {
-      generatedAt: nowIso,
-      timeZone,
-      dateKey: zoned.dateKey,
-      pendingCount: compactClusters.length,
-      clusters: compactClusters,
-      needsDigestOverview,
-      targetDigestSlot: overviewTarget?.slot || null,
-      targetPeriodKey: overviewTarget?.periodKey || null,
-      recentEvents: recentCuratedEvents,
-      recentCuratedEvents,
-      breakingThreshold: Number(settings.breakingThreshold ?? 8.5),
-      domains: DOMAINS,
-      instructions:
-        '请将 pending clusters 合并去重并精炼为高质量中文智库情报条目（titleZh、summaryZh、importanceScore 1-10、tags、isBreaking）；若 needsDigestOverview 为 true，请同时生成 digestOverviewZh（120-240字全球核心脉络综述）。',
-    };
+      const limit = Math.min(100, Math.max(1, Number(maxClusters || 30)));
+      const clusters = await store.getPendingClusters({ status: 'pending', limit });
+
+      const overviewTarget = await detectDigestOverviewTarget(nowDate, settings, prevHealth);
+      const needsDigestOverview = Boolean(overviewTarget);
+
+      let recentCuratedEvents = [];
+      if (needsDigestOverview) {
+        const sinceIso = new Date(nowMs - 14 * 60 * 60 * 1000).toISOString();
+        const recent = await store.listEvents({
+          since: sinceIso,
+          limit: 40,
+          sort: 'score',
+        });
+        recentCuratedEvents = recent.map((e) => ({
+          id: e.id,
+          domain: e.domain,
+          titleZh: e.titleZh || e.algoTitle,
+          summaryZh: String(e.summaryZh || e.algoSummary || '').slice(0, 260),
+          importanceScore: e.importanceScore,
+          isBreaking: Boolean(e.isBreaking),
+          curatedBy: e.curatedBy,
+        }));
+      }
+
+      const compactClusters = clusters.map((c) => ({
+        id: c.id || c.clusterId,
+        clusterId: c.clusterId || c.id,
+        domain: c.domain,
+        algoScore: c.algoScore,
+        algoTitle: c.algoTitle,
+        algoSummary: c.algoSummary,
+        fastTrackBreaking: Boolean(c.fastTrackBreaking),
+        boostSignals: Array.isArray(c.boostSignals) ? c.boostSignals : [],
+        tags: Array.isArray(c.tags) ? c.tags : [],
+        publishedAt: c.publishedAt || c.createdAt,
+        createdAt: c.createdAt,
+        sourceCount: Array.isArray(c.sources) ? c.sources.length : 0,
+        sources: (c.sources || []).slice(0, 6).map((s) => ({
+          sourceId: s.sourceId,
+          sourceName: s.sourceName,
+          title: s.title,
+          url: s.canonicalUrl || s.url,
+          snippet: String(s.snippet || '').slice(0, 220),
+          publishedAt: s.publishedAt,
+          authorityWeight: s.authorityWeight,
+        })),
+      }));
+
+      const shouldRunLlm = compactClusters.length > 0 || needsDigestOverview;
+      let batchId = null;
+      let leaseExpiresAt = null;
+
+      if (!dryRun) {
+        const existingBatches = Array.isArray(prevHealth.activeBatches)
+          ? prevHealth.activeBatches.filter((b) => {
+              const expMs = Date.parse(b?.leaseExpiresAt || '');
+              return Number.isFinite(expMs) && expMs > nowMs;
+            })
+          : [];
+
+        if (shouldRunLlm) {
+          batchId = `batch_${crypto.randomBytes(6).toString('hex')}`;
+          const safeLeaseMinutes = Math.max(1, Math.min(60, Number(leaseMinutes) || 12));
+          leaseExpiresAt = new Date(nowMs + safeLeaseMinutes * 60 * 1000).toISOString();
+          const claimedIds = clusters.map((c) => c.id);
+
+          if (claimedIds.length > 0) {
+            await store.updatePendingClusters(claimedIds, {
+              status: 'leased',
+              leaseBatchId: batchId,
+              leasedAt: nowIso,
+              leaseExpiresAt,
+            });
+          }
+
+          existingBatches.push({
+            batchId,
+            clusterIds: claimedIds,
+            targetDigestSlot: overviewTarget?.slot || null,
+            targetPeriodKey: overviewTarget?.periodKey || null,
+            leasedAt: nowIso,
+            leaseExpiresAt,
+          });
+        }
+
+        await store.saveAgyHealth({
+          lastHeartbeatAt: nowIso,
+          activeBatches: existingBatches,
+        });
+      }
+
+      return {
+        generatedAt: nowIso,
+        timeZone,
+        dateKey: zoned.dateKey,
+        batchId,
+        leaseExpiresAt,
+        dryRun: Boolean(dryRun),
+        shouldRunLlm,
+        pendingCount: compactClusters.length,
+        clusters: compactClusters,
+        needsDigestOverview,
+        targetDigestSlot: overviewTarget?.slot || null,
+        targetPeriodKey: overviewTarget?.periodKey || null,
+        recentEvents: recentCuratedEvents,
+        recentCuratedEvents,
+        breakingThreshold,
+        domains: DOMAINS,
+        instructions:
+          '若 shouldRunLlm 为 false 请立即结束；否则将 pending clusters 合并去重并精炼为高质量中文智库情报条目（titleZh、summaryZh、importanceScore 1-10、tags、isBreaking），提交时务必回传 batchId（以及 targetDigestSlot / targetPeriodKey）；若 needsDigestOverview 为 true，请同时生成 digestOverviewZh（120-240字全球核心脉络综述）。',
+      };
+    } finally {
+      await store.releaseLock(CLAIM_LOCK_ID, lock.token);
+    }
   }
 
   async function promotePendingToAlgoFallback({
@@ -315,6 +469,8 @@ export function createAgyBridge({
         status: 'fallback_promoted',
         fallbackReason: reason,
         promotedAt: nowIso,
+        leaseBatchId: null,
+        leaseExpiresAt: null,
       }
     );
 
@@ -330,23 +486,49 @@ export function createAgyBridge({
     }
 
     const nowDate = now instanceof Date ? now : new Date(now);
+    const nowMs = nowDate.getTime();
     const nowIso = nowDate.toISOString();
-    const settings = await store.getSettings();
     const prevHealth = await store.getAgyHealth();
+
+    const batchId =
+      typeof payload.batchId === 'string' && payload.batchId.trim() ? payload.batchId.trim() : null;
+    const completedBatchIds = Array.isArray(prevHealth.completedBatchIds)
+      ? prevHealth.completedBatchIds
+      : [];
+
+    // Strict batchId replay idempotency: ZERO writes, ZERO duplicate Feishu pushes
+    if (batchId && completedBatchIds.includes(batchId)) {
+      return {
+        ok: true,
+        idempotentReplay: true,
+        batchId,
+        curatedCount: 0,
+        events: [],
+        consumedClusterCount: 0,
+        discardedClusterCount: 0,
+        hasDigestOverview: false,
+        recoveryAlertSent: false,
+        breakingPushedCount: 0,
+        deferredBreakingCount: 0,
+        health: prevHealth,
+      };
+    }
+
+    const settings = await store.getSettings();
     const timeZone = settings.timeZone || 'Asia/Shanghai';
     const breakingThreshold = Number(settings.breakingThreshold ?? 8.5);
     const defaultDateKey = getZonedParts(nowDate, timeZone).dateKey;
+
+    const activeBatches = Array.isArray(prevHealth.activeBatches) ? prevHealth.activeBatches : [];
+    const activeBatch = batchId ? activeBatches.find((b) => b?.batchId === batchId) || null : null;
 
     const rawEvents = Array.isArray(payload.events) ? payload.events : [];
     const allKnownClusters = await store.getPendingClusters({ status: 'all', limit: 500 });
     const clusterById = new Map(allKnownClusters.map((c) => [c.id, c]));
 
-    const consumedClusterIds = new Set([
-      ...(Array.isArray(payload.consumedClusterIds) ? payload.consumedClusterIds.filter(Boolean) : []),
-      ...(Array.isArray(payload.clusterIdsConsumed) ? payload.clusterIdsConsumed.filter(Boolean) : []),
-    ]);
-
+    const curatedClusterIds = new Set();
     const normalizedEvents = [];
+
     for (const item of rawEvents) {
       if (!item || typeof item !== 'object') continue;
 
@@ -358,7 +540,7 @@ export function createAgyBridge({
           ].filter(Boolean)
         )
       );
-      for (const cid of clusterIds) consumedClusterIds.add(cid);
+      for (const cid of clusterIds) curatedClusterIds.add(cid);
 
       const matchedClusters = clusterIds.map((cid) => clusterById.get(cid)).filter(Boolean);
       const firstCluster = matchedClusters[0];
@@ -423,25 +605,69 @@ export function createAgyBridge({
 
     const upserted = normalizedEvents.length > 0 ? await store.upsertEvents(normalizedEvents) : [];
 
-    const consumedList = Array.from(consumedClusterIds);
-    if (consumedList.length > 0) {
-      await store.updatePendingClusters(consumedList, {
+    // Mark emitted clusters as 'curated' and clear any lease metadata
+    const curatedList = Array.from(curatedClusterIds);
+    if (curatedList.length > 0) {
+      await store.updatePendingClusters(curatedList, {
         status: 'curated',
         curatedAt: nowIso,
+        leaseBatchId: null,
+        leaseExpiresAt: null,
+      });
+    }
+
+    // Full-batch consumption: mark every claimed/explicitly-discarded cluster omitted from events[] as 'discarded_by_agy'
+    const discardedCandidates = new Set([
+      ...(Array.isArray(activeBatch?.clusterIds) ? activeBatch.clusterIds : []),
+      ...(Array.isArray(payload.discardedClusterIds) ? payload.discardedClusterIds : []),
+      ...(Array.isArray(payload.consumedClusterIds) ? payload.consumedClusterIds : []),
+      ...(Array.isArray(payload.clusterIdsConsumed) ? payload.clusterIdsConsumed : []),
+    ].filter(Boolean));
+    for (const cid of curatedClusterIds) {
+      discardedCandidates.delete(cid);
+    }
+
+    const discardedList = Array.from(discardedCandidates);
+    if (discardedList.length > 0) {
+      await store.updatePendingClusters(discardedList, {
+        status: 'discarded_by_agy',
+        discardedAt: nowIso,
+        leaseBatchId: null,
+        leaseExpiresAt: null,
       });
     }
 
     const overviewText = String(payload.digestOverviewZh || payload.overviewZh || '').trim();
-    const overviewPatch = overviewText
-      ? {
-          pendingOverview: {
-            overviewZh: overviewText,
-            slot: payload.targetDigestSlot || null,
-            periodKey: payload.targetPeriodKey || null,
-            generatedAt: nowIso,
-          },
+    let overviewPatch = {};
+    if (overviewText) {
+      let resolvedSlot = payload.targetDigestSlot || activeBatch?.targetDigestSlot || null;
+      let resolvedPeriodKey = payload.targetPeriodKey || activeBatch?.targetPeriodKey || null;
+      if (!resolvedPeriodKey) {
+        const inferred = await detectDigestOverviewTarget(nowDate, settings, null);
+        if (inferred) {
+          resolvedSlot = resolvedSlot || inferred.slot;
+          resolvedPeriodKey = inferred.periodKey;
         }
-      : {};
+      }
+      overviewPatch = {
+        pendingOverview: {
+          overviewZh: overviewText,
+          slot: resolvedSlot,
+          periodKey: resolvedPeriodKey,
+          generatedAt: nowIso,
+        },
+      };
+    }
+
+    const remainingActiveBatches = activeBatches.filter((b) => {
+      if (!b || (batchId && b.batchId === batchId)) return false;
+      const expMs = Date.parse(b.leaseExpiresAt || '');
+      return Number.isFinite(expMs) && expMs > nowMs;
+    });
+
+    const nextCompletedBatchIds = batchId
+      ? [...completedBatchIds, batchId].slice(-MAX_COMPLETED_BATCH_IDS)
+      : completedBatchIds;
 
     const wasDegraded =
       Boolean(prevHealth.alertSentForWindow) ||
@@ -458,6 +684,8 @@ export function createAgyBridge({
       model: payload.model || prevHealth.model || null,
       alertSentForWindow: false,
       alertSentAt: null,
+      activeBatches: remainingActiveBatches,
+      completedBatchIds: nextCompletedBatchIds,
       ...overviewPatch,
     });
 
@@ -488,9 +716,12 @@ export function createAgyBridge({
 
     return {
       ok: true,
+      idempotentReplay: false,
+      batchId,
       curatedCount: upserted.length,
       events: upserted,
-      consumedClusterCount: consumedList.length,
+      consumedClusterCount: curatedList.length + discardedList.length,
+      discardedClusterCount: discardedList.length,
       hasDigestOverview: Boolean(overviewText),
       recoveryAlertSent,
       breakingPushedCount: breakingDispatch.pushedCount,
@@ -500,13 +731,15 @@ export function createAgyBridge({
   }
 
   async function reportStatus(
-    { status = 'error', message = '', resetHint = '', model = null } = {},
+    { status = 'error', message = '', resetHint = '', model = null, batchId = null } = {},
     { now = new Date() } = {}
   ) {
     const nowDate = now instanceof Date ? now : new Date(now);
+    const nowMs = nowDate.getTime();
     const nowIso = nowDate.toISOString();
     const prevHealth = await store.getAgyHealth();
     const settings = await store.getSettings();
+    const cleanBatchId = typeof batchId === 'string' && batchId.trim() ? batchId.trim() : null;
 
     if (status === 'healthy') {
       const wasDegraded =
@@ -549,6 +782,7 @@ export function createAgyBridge({
         status: 'healthy',
         alertSent: false,
         recoveryAlertSent,
+        releasedClusterCount: 0,
         promotedCount: 0,
         health: nextHealth,
       };
@@ -556,6 +790,48 @@ export function createAgyBridge({
 
     const normalizedStatus =
       status === 'quota_exhausted' || status === 'offline' ? status : 'error';
+
+    // Early lease release: release matching batchId (or all active leases on quota_exhausted/offline)
+    const activeBatches = Array.isArray(prevHealth.activeBatches) ? prevHealth.activeBatches : [];
+    const leasedClusters = await store.getPendingClusters({ status: 'leased', limit: 200 });
+    const idsToRelease = new Set();
+
+    if (normalizedStatus === 'quota_exhausted' || normalizedStatus === 'offline') {
+      for (const c of leasedClusters) idsToRelease.add(c.id);
+      for (const b of activeBatches) {
+        for (const cid of b?.clusterIds || []) idsToRelease.add(cid);
+      }
+    } else if (cleanBatchId) {
+      for (const c of leasedClusters) {
+        if (c.leaseBatchId === cleanBatchId) idsToRelease.add(c.id);
+      }
+      const matchedBatch = activeBatches.find((b) => b?.batchId === cleanBatchId);
+      for (const cid of matchedBatch?.clusterIds || []) {
+        if (leasedClusters.some((c) => c.id === cid)) {
+          idsToRelease.add(cid);
+        }
+      }
+    }
+
+    const releasedIds = Array.from(idsToRelease);
+    if (releasedIds.length > 0) {
+      await store.updatePendingClusters(releasedIds, {
+        status: 'pending',
+        leaseBatchId: null,
+        leasedAt: null,
+        leaseExpiresAt: null,
+      });
+    }
+
+    const remainingActiveBatches =
+      normalizedStatus === 'quota_exhausted' || normalizedStatus === 'offline'
+        ? []
+        : activeBatches.filter((b) => {
+            if (!b || (cleanBatchId && b.batchId === cleanBatchId)) return false;
+            const expMs = Date.parse(b.leaseExpiresAt || '');
+            return Number.isFinite(expMs) && expMs > nowMs;
+          });
+
     const pendingClusters = await store.getPendingClusters({ status: 'pending', limit: 100 });
 
     let alertSent = false;
@@ -593,14 +869,13 @@ export function createAgyBridge({
       model: model || prevHealth.model || null,
       alertSentForWindow: Boolean(prevHealth.alertSentForWindow || alertSent),
       alertSentAt: alertSent ? nowIso : prevHealth.alertSentAt || null,
+      activeBatches: remainingActiveBatches,
     });
 
     const clustersToPromote =
       normalizedStatus === 'quota_exhausted' || normalizedStatus === 'offline'
         ? pendingClusters
-        : pendingClusters.filter(
-            (c) => Boolean(c.fastTrackBreaking) || Number(c.algoScore ?? 0) >= 7.5
-          );
+        : pendingClusters.filter((c) => Boolean(c.fastTrackBreaking));
 
     const promoted = await promotePendingToAlgoFallback({
       clusters: clustersToPromote,
@@ -617,6 +892,7 @@ export function createAgyBridge({
       ok: true,
       status: normalizedStatus,
       alertSent,
+      releasedClusterCount: releasedIds.length,
       promotedCount: promoted.promotedCount,
       breakingPushedCount: breakingDispatch.pushedCount,
       deferredBreakingCount: breakingDispatch.deferredCount,
@@ -630,5 +906,6 @@ export function createAgyBridge({
     reportStatus,
     promotePendingToAlgoFallback,
     dispatchBreakingCandidates,
+    reclaimExpiredLeases,
   };
 }

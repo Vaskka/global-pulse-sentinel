@@ -76,6 +76,14 @@
       "type": ["string", "null"],
       "maxLength": 800,
       "description": "2-4 sentence cross-domain executive summary ('全球核心脉络') when needsDigestOverview is true; null otherwise."
+    },
+    "discardedClusterIds": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Optional list of low-value, redundant, or noisy pending clusterIds explicitly discarded by AGY so they are never re-queued."
     }
   }
 }

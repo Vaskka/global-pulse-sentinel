@@ -1,6 +1,9 @@
 import { filterSafeToPurge } from '../backup/coldArchiveService.js';
 import { fetchDueSources } from '../ingestion/fetcher.js';
-import { processRawItems } from '../ingestion/prefilterAndCluster.js';
+import {
+  processRawItems,
+  reconcileClustersAgainstHistory,
+} from '../ingestion/prefilterAndCluster.js';
 import {
   buildDigestCards,
   buildQuotaAlertCard,
@@ -28,6 +31,17 @@ function toMs(value) {
   if (value instanceof Date) return value.getTime();
   const parsed = Date.parse(value);
   return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+function mergeEventSources(existingSources = [], addedSources = []) {
+  const seen = new Map();
+  for (const s of [...existingSources, ...addedSources]) {
+    if (!s || typeof s !== 'object') continue;
+    const key = s.canonicalUrl || s.url || `${s.sourceId || ''}:${s.title || ''}`;
+    if (!key || seen.has(key)) continue;
+    seen.set(key, s);
+  }
+  return Array.from(seen.values());
 }
 
 function buildAlgoExecutiveOverview({ slot, grouped, overnightBreaking = [], totalEvents = 0 }) {
@@ -458,6 +472,10 @@ export function createOrchestrator({
       fetchedItems: 0,
       uniqueRawItems: 0,
       clustersCreated: 0,
+      absorbedIntoCuratedCount: 0,
+      mergedIntoPendingCount: 0,
+      newlyQueuedCount: 0,
+      reclaimedExpiredLeasesCount: 0,
       watchdogTriggered: false,
       watchdogAlertSent: false,
       fallbackPromotedCount: 0,
@@ -488,6 +506,13 @@ export function createOrchestrator({
         end: settings.quietEnd || '07:30',
       });
 
+      // Reclaim any crashed worker's expired batch leases back to 'pending'
+      // (unexpired active leases remain protected from watchdog & double-claims)
+      if (typeof bridge.reclaimExpiredLeases === 'function') {
+        const reclaimed = await bridge.reclaimExpiredLeases(nowDate);
+        summary.reclaimedExpiredLeasesCount = reclaimed?.reclaimedCount || 0;
+      }
+
       // Step 2: Fetch due sources & update source health/ETags
       let fetchResult = { items: [], sourceUpdates: [], stats: {} };
       try {
@@ -512,7 +537,7 @@ export function createOrchestrator({
         await store.updateSourcesHealth(fetchResult.sourceUpdates);
       }
 
-      // Step 3: Local prefilter, lossless raw archive staging, clustering, and dedup update
+      // Step 3: Local prefilter, lossless raw archive staging, clustering, and cross-tick history reconciliation
       const processed = processRawItems({
         items: rawFetchedItems,
         dedupIndex,
@@ -524,7 +549,6 @@ export function createOrchestrator({
       const newUniqueRawItems = processed.newUniqueRawItems || [];
       const newClusters = processed.clusters || [];
       summary.uniqueRawItems = newUniqueRawItems.length;
-      summary.clustersCreated = newClusters.length;
 
       if (newUniqueRawItems.length > 0) {
         const itemsByDate = new Map();
@@ -550,15 +574,71 @@ export function createOrchestrator({
       }
 
       if (newClusters.length > 0) {
-        await store.savePendingClusters(
-          newClusters.map((c) => ({
-            ...c,
-            id: c.id || c.clusterId,
-            clusterId: c.clusterId || c.id,
-            dateKey: c.dateKey || zoned.dateKey,
-            createdAt: c.createdAt || nowIso,
-          }))
-        );
+        const since24hIso = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
+        const [existingPendingClusters, recentCuratedEvents] = await Promise.all([
+          store.getPendingClusters({ status: ['pending', 'leased'], limit: 200 }),
+          store.listEvents({ since: since24hIso, limit: 250 }),
+        ]);
+
+        const reconciled = reconcileClustersAgainstHistory({
+          clusters: newClusters,
+          existingPendingClusters,
+          recentCuratedEvents,
+          now: nowDate,
+        });
+
+        // Stage 1: Silently attach follow-up media links to already-curated 24h events (0 AGY quota)
+        for (const att of reconciled.eventSourceAttachments || []) {
+          const existingEvent = await store.getEvent(att.eventId);
+          if (!existingEvent) continue;
+          const mergedSources = mergeEventSources(existingEvent.sources || [], att.addedSources || []);
+          const mergedClusterIds = Array.from(
+            new Set([...(existingEvent.clusterIds || []), att.clusterId].filter(Boolean))
+          );
+          await store.updateEvent(att.eventId, {
+            sources: mergedSources,
+            sourceCount: mergedSources.length,
+            clusterIds: mergedClusterIds,
+          });
+        }
+
+        // Stage 2: Merge cross-tick follow-up coverage into existing pending/leased clusters in-place
+        for (const merge of reconciled.pendingClusterMerges || []) {
+          await store.updatePendingClusters([merge.clusterId], {
+            sources: merge.mergedSources,
+            sourceCount: merge.sourceCount,
+            boostSignals: merge.boostSignals,
+            rawItemIds: merge.rawItemIds,
+            algoScore: merge.algoScore,
+            algoTitle: merge.algoTitle,
+            algoSummary: merge.algoSummary,
+            fastTrackBreaking: merge.fastTrackBreaking,
+            publishedAt: merge.publishedAt,
+          });
+        }
+
+        // Stage 3: Queue ONLY genuinely brand-new stories
+        const toQueue = reconciled.newPendingClusters || [];
+        if (toQueue.length > 0) {
+          await store.savePendingClusters(
+            toQueue.map((c) => ({
+              ...c,
+              id: c.id || c.clusterId,
+              clusterId: c.clusterId || c.id,
+              dateKey: c.dateKey || zoned.dateKey,
+              createdAt: c.createdAt || nowIso,
+            }))
+          );
+        }
+
+        summary.absorbedIntoCuratedCount =
+          reconciled.stats?.absorbedIntoCuratedCount ??
+          (reconciled.eventSourceAttachments?.length || 0);
+        summary.mergedIntoPendingCount =
+          reconciled.stats?.mergedIntoPendingCount ??
+          (reconciled.pendingClusterMerges?.length || 0);
+        summary.newlyQueuedCount = reconciled.stats?.newlyQueuedCount ?? toQueue.length;
+        summary.clustersCreated = summary.newlyQueuedCount;
       }
 
       if (processed.updatedDedupIndex) {
@@ -771,10 +851,14 @@ export function createOrchestrator({
 
       // Step 8: Append summary to run_logs
       const durationMs = Date.now() - startedMs;
+      const dedupNote =
+        summary.absorbedIntoCuratedCount > 0 || summary.mergedIntoPendingCount > 0
+          ? ` / 吸收至已精炼 ${summary.absorbedIntoCuratedCount} / 跨轮合并 ${summary.mergedIntoPendingCount}`
+          : '';
       await store.addRunLog({
         type: trigger === 'manual' ? 'manual_tick' : 'cron_tick',
         status: errors.length > 0 ? 'warning' : 'ok',
-        message: `采集 ${summary.fetchedItems} 条（新增无损 ${summary.uniqueRawItems} 条 / 聚类 ${summary.clustersCreated} 组），突发直推 ${summary.breakingPushedCount}，延后 ${summary.breakingDeferredCount}${summary.digestDispatched ? `，已发简报 ${summary.digestPeriodKey}` : ''}`,
+        message: `采集 ${summary.fetchedItems} 条（新增无损 ${summary.uniqueRawItems} 条 / 新入队 ${summary.clustersCreated} 组${dedupNote}），突发直推 ${summary.breakingPushedCount}，延后 ${summary.breakingDeferredCount}${summary.digestDispatched ? `，已发简报 ${summary.digestPeriodKey}` : ''}`,
         details: {
           ...summary,
           dateKey: zoned.dateKey,

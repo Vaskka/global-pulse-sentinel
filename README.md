@@ -46,14 +46,17 @@
 
 ## 3. Antigravity Web `/automation` 零服务器配置
 
-在 Antigravity Web 中新建定时自动化任务（推荐频率：**每 45 分钟**，以及每日 `07:45`、`19:45` UTC+8 各执行一次），将以下 Prompt 复制并替换其中的 `<SERVICE_URL>` 与 `<WORKER_SECRET>`：
+在 Antigravity Web 中新建定时自动化任务（推荐频率：**每 30 分钟**，服务端内置跨周期语义合并、24h 已精炼事件零额度吸收与 12 分钟原子批次租约锁，不会重复消费额度），将以下 Prompt 复制并替换其中的 `<SERVICE_URL>` 与 `<WORKER_SECRET>`：
 
 ```text
 请执行全球情报哨兵的定时 AGY 精炼任务：
 1. 调用 GET <SERVICE_URL>/api/worker/pending-batches，请求头携带 Authorization: Bearer <WORKER_SECRET>。
-2. 若返回的 clusters 为空且 needsDigestOverview 为 false，直接结束本次任务以节省额度。
-3. 若存在待处理 clusters，请以顶级智库中文情报编辑的标准进行跨源合并去重与中文精炼，严格输出 JSON：
+2. 若返回 shouldRunLlm === false（或 clusters 为空且 needsDigestOverview 为 false），请立即结束本次任务，不要做任何额外分析，实现零额度消耗。
+3. 若 shouldRunLlm === true，请记录服务端返回的 batchId、targetDigestSlot 与 targetPeriodKey，以顶级智库中文情报编辑的标准对 clusters 进行跨源合并去重与中文精炼，严格输出 JSON：
    {
+     "batchId": "<原样回传服务端返回的 batchId>",
+     "targetDigestSlot": "<原样回传 targetDigestSlot，无则为 null>",
+     "targetPeriodKey": "<原样回传 targetPeriodKey，无则为 null>",
      "events": [
        {
          "clusterIds": ["..."],
@@ -65,11 +68,12 @@
          "isBreaking": true/false
        }
      ],
+     "discardedClusterIds": ["可选：明显低价值或噪音 clusterId"],
      "digestOverviewZh": "当 needsDigestOverview=true 时撰写 2-4 句全球核心脉络，否则为 null"
    }
-   规则：仅当 importanceScore >= 8.5 且属于全球重磅突发时 isBreaking 为 true。
-4. 将结果 POST 至 <SERVICE_URL>/api/worker/submit-results（Authorization: Bearer <WORKER_SECRET>）。
-5. 若执行过程中遇到订阅额度耗尽或限流错误，请立即 POST <SERVICE_URL>/api/worker/report-status，Body 为 {"status":"quota_exhausted","message":"<错误原因>"}，以便系统推送飞书告警并接管兜底。
+   规则：仅当 importanceScore >= 8.5 且属于全球重磅突发时 isBreaking 为 true；必须原样回传 batchId、targetDigestSlot 与 targetPeriodKey，确保幂等提交与全批次消费不重复回流。
+4. 将上述完整 JSON POST 至 <SERVICE_URL>/api/worker/submit-results（Authorization: Bearer <WORKER_SECRET>）。
+5. 若执行过程中遇到订阅额度耗尽、限流或异常错误，请立即 POST <SERVICE_URL>/api/worker/report-status，Body 为 {"status":"quota_exhausted","message":"<错误原因>","batchId":"<服务端返回的 batchId>"}，以便服务端立即释放批次租约、推送飞书告警并无缝切换算法兜底。
 ```
 
 ---

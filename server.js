@@ -478,7 +478,18 @@ export function createApp({
     asyncRoute(async (req, res) => {
       const now = req.query.now ? new Date(String(req.query.now)) : new Date();
       const maxClusters = Number(req.query.maxClusters || req.query.limit || 30);
-      const payload = await bridge.getPendingBatches({ now, maxClusters });
+      const dryRunParam = String(req.query.dryRun || '').trim().toLowerCase();
+      const dryRun = dryRunParam === '1' || dryRunParam === 'true';
+      const leaseMinutes =
+        req.query.leaseMinutes !== undefined && req.query.leaseMinutes !== ''
+          ? Number(req.query.leaseMinutes)
+          : undefined;
+      const payload = await bridge.getPendingBatches({
+        now,
+        maxClusters,
+        ...(Number.isFinite(leaseMinutes) ? { leaseMinutes } : {}),
+        dryRun,
+      });
       res.json(payload);
     })
   );
@@ -489,20 +500,24 @@ export function createApp({
     asyncRoute(async (req, res) => {
       const now = req.body?.now ? new Date(req.body.now) : new Date();
       const result = await bridge.submitResults(req.body || {}, { now });
-      await store.addRunLog({
-        type: 'agy_submit',
-        status: 'ok',
-        message: `AGY 分析端回传 ${result.curatedCount} 条精炼情报（消耗 ${result.consumedClusterCount} 组聚类，突发直推 ${result.breakingPushedCount}）`,
-        details: {
-          curatedCount: result.curatedCount,
-          consumedClusterCount: result.consumedClusterCount,
-          hasDigestOverview: result.hasDigestOverview,
-          breakingPushedCount: result.breakingPushedCount,
-          deferredBreakingCount: result.deferredBreakingCount,
-          recoveryAlertSent: result.recoveryAlertSent,
-        },
-        createdAt: now.toISOString(),
-      });
+      if (!result?.idempotentReplay) {
+        await store.addRunLog({
+          type: 'agy_submit',
+          status: 'ok',
+          message: `AGY 分析端回传 ${result.curatedCount} 条精炼情报（消耗 ${result.consumedClusterCount} 组聚类，丢弃低价值 ${result.discardedClusterCount || 0} 组，突发直推 ${result.breakingPushedCount}）`,
+          details: {
+            batchId: result.batchId || null,
+            curatedCount: result.curatedCount,
+            consumedClusterCount: result.consumedClusterCount,
+            discardedClusterCount: result.discardedClusterCount || 0,
+            hasDigestOverview: result.hasDigestOverview,
+            breakingPushedCount: result.breakingPushedCount,
+            deferredBreakingCount: result.deferredBreakingCount,
+            recoveryAlertSent: result.recoveryAlertSent,
+          },
+          createdAt: now.toISOString(),
+        });
+      }
       res.json(result);
     })
   );
@@ -512,9 +527,9 @@ export function createApp({
     verifyWorkerAuth,
     asyncRoute(async (req, res) => {
       const now = req.body?.now ? new Date(req.body.now) : new Date();
-      const { status, message, resetHint, model } = req.body || {};
+      const { status, message, resetHint, model, batchId } = req.body || {};
       const result = await bridge.reportStatus(
-        { status, message, resetHint, model },
+        { status, message, resetHint, model, batchId },
         { now }
       );
       await store.addRunLog({
@@ -522,8 +537,10 @@ export function createApp({
         status: result.status === 'healthy' ? 'ok' : 'warning',
         message: `AGY 状态上报：${result.status}${message ? `（${String(message).slice(0, 120)}）` : ''}`,
         details: {
+          batchId: batchId || null,
           agyStatus: result.status,
           alertSent: result.alertSent,
+          releasedClusterCount: result.releasedClusterCount || 0,
           promotedCount: result.promotedCount,
           model: model || null,
         },

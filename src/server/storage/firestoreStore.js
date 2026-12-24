@@ -139,6 +139,8 @@ function createDefaultAgyHealth() {
     alertSentForWindow: false,
     alertSentAt: null,
     pendingOverview: null,
+    activeBatches: [],
+    completedBatchIds: [],
     lastPurgeDateKey: null,
     updatedAt: null,
   };
@@ -871,7 +873,10 @@ export function createMemoryStore(options = {}) {
 
     async getPendingClusters({ status = 'pending', limit = 100 } = {}) {
       let list = Array.from(collections[COLLECTIONS.PENDING_CLUSTERS].values());
-      if (status && status !== 'all') {
+      if (Array.isArray(status)) {
+        const allowed = new Set(status);
+        list = list.filter((c) => allowed.has(c.status));
+      } else if (status && status !== 'all') {
         list = list.filter((c) => c.status === status);
       }
       list = sortPendingClusters(list);
@@ -1535,7 +1540,12 @@ export function createFirestoreStore(options = {}) {
 
     async getPendingClusters({ status = 'pending', limit = 100 } = {}) {
       let snap;
-      if (status && status !== 'all') {
+      if (Array.isArray(status) && status.length > 0) {
+        snap = await db
+          .collection(COLLECTIONS.PENDING_CLUSTERS)
+          .where('status', 'in', status.slice(0, 10))
+          .get();
+      } else if (status && status !== 'all') {
         snap = await db
           .collection(COLLECTIONS.PENDING_CLUSTERS)
           .where('status', '==', status)
