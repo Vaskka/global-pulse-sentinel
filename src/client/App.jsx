@@ -630,6 +630,7 @@ export default function App() {
         {/* Collapsible Setup & Automation Banner */}
         <SetupWizard
           secrets={secrets}
+          driveFolderId={settings?.driveFolderId || ''}
           isOpen={setupOpen}
           onToggleOpen={() => {
             userToggledSetupRef.current = true;

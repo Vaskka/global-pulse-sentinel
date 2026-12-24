@@ -46,20 +46,29 @@
 
 ## 3. Antigravity Web `/automation` 零服务器配置
 
-在 Antigravity Web 中新建定时自动化任务（推荐频率：**每 30 分钟**，服务端内置跨周期语义合并、24h 已精炼事件零额度吸收与 12 分钟原子批次租约锁，不会重复消费额度），将以下 Prompt 复制并替换其中的 `<SERVICE_URL>` 与 `<WORKER_SECRET>`：
+在 Antigravity Web 中建议按职责拆分为两个独立的单次执行自动化任务，由 Automations 界面控制调度周期（Prompt 正文不包含固定频率前缀）。
+
+> **占位符说明**：Prompt 中仅 `<SERVICE_URL>` 与 `<替换为你的WORKER_SECRET>` 为**静态配置项**（需在创建任务前替换为你的服务地址与 Worker 令牌，或在 Web 控制台顶部引导栏点击「轮换令牌」后直接一键复制已自动填充的版本）；其余如 `batchId`、`targetDigestSlot`、`targetPeriodKey`、`dateKey` 等均为 **AGY 运行时从接口响应自动读取的动态字段**，无需手动修改。
+>
+> **心跳阈值建议**：采用 `Hourly`（每小时一次）调度时，建议在 Web 控制台「运维与冷备」中将 `agyHeartbeatTimeoutMinutes` 调至 **`95` 分钟**，避免两次运行间隔误触发超时告警；如需 30 分钟粒度，可创建两个错峰半小时的 `Hourly` 任务（服务端具备跨周期语义合并、24h 已精炼事件零额度吸收与 12 分钟原子批次租约锁，不会重复消耗额度）。
+
+### 3.1 任务 A：每小时情报精炼
+
+- **Automations 调度**：`Hourly`
+- **推荐模型**：`Flash` / `Flash Lite`
 
 ```text
-请执行全球情报哨兵的定时 AGY 精炼任务：
-1. 调用 GET <SERVICE_URL>/api/worker/pending-batches，请求头携带 Authorization: Bearer <WORKER_SECRET>。
-2. 若返回 shouldRunLlm === false（或 clusters 为空且 needsDigestOverview 为 false），请立即结束本次任务，不要做任何额外分析，实现零额度消耗。
-3. 若 shouldRunLlm === true，请记录服务端返回的 batchId、targetDigestSlot 与 targetPeriodKey，以顶级智库中文情报编辑的标准对 clusters 进行跨源合并去重与中文精炼，严格输出 JSON：
+请执行一次全球情报哨兵的语料精炼任务（单次执行完毕即结束）：
+1. 使用 curl 调用 GET <SERVICE_URL>/api/worker/pending-batches，请求头携带 Authorization: Bearer <替换为你的WORKER_SECRET>。
+2. 若响应中 shouldRunLlm === false（或 clusters 为空且 needsDigestOverview 为 false），请立即结束本次任务，不要做任何额外分析，实现零额度消耗。
+3. 若 shouldRunLlm === true，请记录第 1 步返回的 batchId、targetDigestSlot 与 targetPeriodKey，以顶级智库中文情报编辑的标准对 clusters 进行跨源合并去重与中文精炼，构造如下 JSON：
    {
-     "batchId": "<原样回传服务端返回的 batchId>",
-     "targetDigestSlot": "<原样回传 targetDigestSlot，无则为 null>",
-     "targetPeriodKey": "<原样回传 targetPeriodKey，无则为 null>",
+     "batchId": "第1步返回的batchId",
+     "targetDigestSlot": "第1步返回的targetDigestSlot，无则为null",
+     "targetPeriodKey": "第1步返回的targetPeriodKey，无则为null",
      "events": [
        {
-         "clusterIds": ["..."],
+         "clusterIds": ["对应的clusterId数组"],
          "domain": "tech_ai | geopolitics | macro_finance | science",
          "titleZh": "精炼中文标题",
          "summaryZh": "2-3 句客观中文事实与影响摘要",
@@ -68,12 +77,28 @@
          "isBreaking": true/false
        }
      ],
-     "discardedClusterIds": ["可选：明显低价值或噪音 clusterId"],
+     "discardedClusterIds": ["可选：明显低价值或噪音的clusterId数组"],
      "digestOverviewZh": "当 needsDigestOverview=true 时撰写 2-4 句全球核心脉络，否则为 null"
    }
-   规则：仅当 importanceScore >= 8.5 且属于全球重磅突发时 isBreaking 为 true；必须原样回传 batchId、targetDigestSlot 与 targetPeriodKey，确保幂等提交与全批次消费不重复回流。
-4. 将上述完整 JSON POST 至 <SERVICE_URL>/api/worker/submit-results（Authorization: Bearer <WORKER_SECRET>）。
-5. 若执行过程中遇到订阅额度耗尽、限流或异常错误，请立即 POST <SERVICE_URL>/api/worker/report-status，Body 为 {"status":"quota_exhausted","message":"<错误原因>","batchId":"<服务端返回的 batchId>"}，以便服务端立即释放批次租约、推送飞书告警并无缝切换算法兜底。
+   规则：仅当 importanceScore >= 8.5 且属于全球重磅突发时 isBreaking 为 true；必须原样回传第 1 步返回的 batchId、targetDigestSlot 与 targetPeriodKey，确保幂等提交与全批次消费不重复回流。
+4. 使用 curl 将上述完整 JSON POST 至 <SERVICE_URL>/api/worker/submit-results（请求头携带 Authorization: Bearer <替换为你的WORKER_SECRET> 与 Content-Type: application/json）。
+5. 若执行过程中遇到订阅额度耗尽、限流或异常错误，请立即 POST <SERVICE_URL>/api/worker/report-status，Body 为 {"status":"quota_exhausted","message":"本次遇到的具体错误原因","batchId":"第1步返回的batchId"}，以便服务端立即释放批次租约、推送飞书告警并无缝切换算法兜底。
+```
+
+### 3.2 任务 B：每日 Google Drive 无损冷存备份
+
+- **Automations 调度**：`Daily`（东八区 `01:30`）
+- **推荐模型**：`Flash Lite`
+
+```text
+请执行一次全球情报哨兵的 Google Drive 100% 无损冷存备份任务（单次执行完毕即结束）：
+1. 使用 curl 调用 GET <SERVICE_URL>/api/worker/cold-backup/pending-dates，请求头携带 Authorization: Bearer <替换为你的WORKER_SECRET>。
+2. 若返回的待备份日期列表为空，请立即结束本次任务。
+3. 对列表中的每一个待备份日期 dateKey（YYYY-MM-DD）：
+   a. 调用 GET <SERVICE_URL>/api/worker/cold-backup/export?date=该日期dateKey（携带相同 Bearer 令牌），获取该日全部无损文件（base64 内容）、sha256 与统计信息。
+   b. 将全部文件解码至临时目录并逐一校验本地 SHA-256 与服务端一致。
+   c. 使用 gdrive CLI 自动查找或创建根目录 GlobalPulse-Archive 及 YYYY/MM 子目录，将全部校验通过的文件上传（若同名文件已存在则原地更新）。
+   d. 获取目标月份目录 ID 与链接后，POST <SERVICE_URL>/api/worker/cold-backup/ack（携带相同 Bearer 令牌），回写 dateKey、driveFolderId、driveFolderUrl、drivePath、files（含 driveFileId 与 sha256）、manifestSha256、stats 与 archivedBy: "agy_cli"，最后清理本地临时文件。
 ```
 
 ---

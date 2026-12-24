@@ -42,6 +42,7 @@ function getReceiveTypeLabel(typeId) {
 
 export default function SetupWizard({
   secrets,
+  driveFolderId = '',
   isOpen,
   onToggleOpen,
   onSecretsUpdated,
@@ -164,22 +165,36 @@ export default function SetupWizard({
     return `官方应用 SDK 已就绪（${domainText} · ${secrets?.feishuAppId || 'App'} → ${targetPreview}）· 可随时测试卡片或拉取群聊`;
   }, [feishuConfigured, savedMode, webhookMasked, secrets]);
 
-  const automationPrompt = useMemo(() => {
-    const tokenHint = revealedTokens?.workerSecret || '<你的 WORKER_SECRET>';
-    return `每隔 30 分钟执行一次全球情报哨兵精炼任务：
-1. 调用 GET ${originUrl}/api/worker/pending-batches（请求头 Authorization: Bearer ${tokenHint}）原子认领本批次待分析聚类（返回含 batchId、shouldRunLlm、clusters、needsDigestOverview、targetDigestSlot、targetPeriodKey）。
+  const curationPrompt = useMemo(() => {
+    const tokenHint = revealedTokens?.workerSecret || '<替换为你的WORKER_SECRET>';
+    return `请执行一次全球情报哨兵的语料精炼任务（单次执行完毕即结束）：
+1. 使用 curl 调用 GET ${originUrl}/api/worker/pending-batches（请求头 Authorization: Bearer ${tokenHint}）原子认领本批次待分析聚类（返回含 batchId、shouldRunLlm、clusters、needsDigestOverview、targetDigestSlot、targetPeriodKey、recentEvents）。
 2. 若返回 shouldRunLlm === false，或 clusters 为空且 needsDigestOverview === false，请直接结束本次任务，不要进行任何模型分析，避免消耗订阅额度。
-3. 严格按智库标准，将本批次 clusters 提炼为中文精炼事件：
-   - 合并同一事件的多源聚类 clusterIds；对明确无价值的低信号聚类可填入 discardedClusterIds 列表（未入选 events 的同批次聚类也会自动标记丢弃，不会反复入队）
-   - domain 归类为 tech_ai / geopolitics / macro_finance / science 之一
-   - titleZh（精炼专业中文标题）、summaryZh（2-3 句核心事实与影响分析）、importanceScore（1.0-10.0）、tags、isBreaking（>=8.5 且具有重大即时冲击）
-   - 仅当 needsDigestOverview === true 时，额外撰写 2-4 句《全球核心脉络》跨领域宏观综述 digestOverviewZh
-4. 将结果 POST 至 ${originUrl}/api/worker/submit-results（同样携带 Bearer Token），请求体务必原样回传本批次的 batchId、targetDigestSlot、targetPeriodKey（以及 events、discardedClusterIds、digestOverviewZh），确保严格幂等与整批消费不重复。
-5. 如遇到订阅额度耗尽、限流或执行异常，立即 POST ${originUrl}/api/worker/report-status 发送 {"status":"quota_exhausted","batchId":"<上述返回的 batchId>","message":"AGY 订阅额度触顶"}，以便服务端立即释放该批次租约、发送飞书告警并切换至算法兜底模式。`;
+3. 严格按智库标准，将本批次 clusters 整理为严格 JSON 结果，务必原样回传第1步返回的 batchId、targetDigestSlot、targetPeriodKey，并生成：
+   - events：每条包含 clusterIds、domain（tech_ai / geopolitics / macro_finance / science）、titleZh（精炼专业中文标题）、summaryZh（2-3 句核心事实与影响分析）、importanceScore（1.0-10.0）、tags、isBreaking（>=8.5 且具有重大即时冲击）；合并同一事件的多源聚类
+   - discardedClusterIds：明确低价值或噪音聚类的 ID 列表（未入选 events 的同批次聚类也会自动标记丢弃，不会反复入队）
+   - digestOverviewZh：仅当 needsDigestOverview === true 时，结合 recentEvents 撰写 2-4 句《全球核心脉络》跨领域宏观综述，否则填 null
+4. 使用 curl 将上述 JSON 以 POST 发送至 ${originUrl}/api/worker/submit-results（请求头 Authorization: Bearer ${tokenHint}，Content-Type: application/json），确保严格幂等与整批消费不重复。
+5. 如遇到订阅额度耗尽、限流或执行异常，立即使用 curl POST 至 ${originUrl}/api/worker/report-status（携带相同 Bearer Token），请求体发送 {"status":"quota_exhausted","batchId":"第1步返回的batchId","message":"AGY 订阅额度触顶"}，以便服务端立即释放该批次租约、发送飞书告警并切换至算法兜底模式。`;
   }, [originUrl, revealedTokens]);
 
+  const backupPrompt = useMemo(() => {
+    const tokenHint = revealedTokens?.workerSecret || '<替换为你的WORKER_SECRET>';
+    const trimmedFolderId = String(driveFolderId || '').trim();
+    const driveFolderHint = trimmedFolderId
+      ? `（根目录 ID 为 ${trimmedFolderId}，若年份或月份子目录不存在则先创建）`
+      : '（自动查找或创建根目录 GlobalPulse-Archive 及 YYYY/MM 子目录）';
+    return `请执行一次全球情报哨兵的 Google Drive 100% 无损冷存备份任务（单次执行完毕即结束）：
+1. 使用 curl 调用 GET ${originUrl}/api/worker/cold-backup/pending-dates（请求头 Authorization: Bearer ${tokenHint}）查询尚未完成冷存归档的历史日期列表；若返回日期列表为空，直接结束本次任务。
+2. 逐个遍历第1步返回的待归档日期（记为当前日期 dateKey，格式 YYYY-MM-DD）：
+   - 使用 curl 调用 GET ${originUrl}/api/worker/cold-backup/export?date=当前待归档日期（携带相同 Bearer Token）获取当日无损压缩归档包（含原始抓取 .jsonl.gz、精炼事件 .jsonl.gz、简报 JSON/MD 及 manifest 校验清单）
+   - 在本地解码各文件 base64 内容并逐一校验 SHA-256 与返回摘要完全一致
+   - 使用 gdrive CLI 将全部归档文件上传至 Google Drive 的 GlobalPulse-Archive/YYYY/MM/ 目录${driveFolderHint}
+3. 每个日期的所有文件上传并校验成功后，使用 curl POST 至 ${originUrl}/api/worker/cold-backup/ack（携带相同 Bearer Token），回传该日期的 dateKey、driveFolderId、driveFolderUrl、files（每文件含 filename、driveFileId、sha256、sizeBytes、recordCount）及 manifestSha256，确认冷存落盘以解锁安全留存清理。`;
+  }, [originUrl, revealedTokens, driveFolderId]);
+
   const cliCommand = useMemo(() => {
-    const tokenHint = revealedTokens?.workerSecret || '<你的 WORKER_SECRET>';
+    const tokenHint = revealedTokens?.workerSecret || '<替换为你的WORKER_SECRET>';
     return `# 1. 执行一次 AGY 订阅端无头精炼（可加入系统定时任务或 crontab）
 SERVICE_URL="${originUrl}" \\
 WORKER_SECRET="${tokenHint}" \\
@@ -895,40 +910,121 @@ node scripts/agy-headless-worker.mjs --backup`;
                   </div>
                 </div>
 
-                <p className="text-xs text-[#475569] leading-relaxed">
-                  {guideTab === 'automation'
-                    ? '直接粘贴以下指令到 Antigravity 网页端 /automation 定时工作流，使用您的订阅额度每 30 分钟自动拉取高价值聚类并回传中文智库分析。'
-                    : '在任意安装了 agy CLI 的电脑或服务器上运行下方命令，即可全自动完成智能精炼与 Google Drive 每日无损冷存归档。'}
-                </p>
+                {guideTab === 'automation' ? (
+                  <div className="space-y-3">
+                    <p className="text-xs text-[#475569] leading-relaxed">
+                      在 Antigravity 网页端 <code className="font-mono-tabular text-[#0F172A]">/automation</code> 中分别创建以下两条单次执行工作流（执行频率由 Automations 界面控制，提示词本身不含频率前缀）。先点击下方「轮换 Worker Token」将自动回填真实 <code className="font-mono-tabular text-[#0F172A]">WORKER_SECRET</code>，其余运行时动态字段（如 batchId、待归档日期）无需手动修改。
+                    </p>
 
-                <div className="relative rounded-lg border border-[#E4E0D8] bg-[#F7F5F0] p-4">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      handleCopy(
-                        guideTab === 'automation' ? 'prompt' : 'cli',
-                        guideTab === 'automation' ? automationPrompt : cliCommand
-                      )
-                    }
-                    className="absolute right-3 top-3 inline-flex items-center gap-1 rounded-md border border-[#D4CFC4] bg-white px-2.5 py-1 text-[11px] font-medium text-[#0F172A] hover:bg-[#F4F1EA] transition cursor-pointer"
-                  >
-                    {copiedKey === (guideTab === 'automation' ? 'prompt' : 'cli') ? (
-                      <>
-                        <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
-                        <span>已复制</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>一键复制</span>
-                      </>
-                    )}
-                  </button>
+                    {/* Task A: Hourly Intelligence Curation Prompt */}
+                    <div className="rounded-lg border border-[#E4E0D8] bg-[#F7F5F0] overflow-hidden">
+                      <div className="px-3.5 py-2.5 border-b border-[#E4E0D8] bg-[#F0EDE6]/80 flex flex-wrap items-center justify-between gap-2">
+                        <div className="space-y-0.5 min-w-0">
+                          <div className="text-xs font-semibold text-[#0F172A]">
+                            任务 A：每小时情报精炼 Prompt
+                          </div>
+                          <div className="text-[11px] text-[#475569]">
+                            Automations 调度选 <code className="font-mono-tabular text-[#0F172A]">Hourly</code> · 模型选{' '}
+                            <code className="font-mono-tabular text-[#0F172A]">Flash</code> /{' '}
+                            <code className="font-mono-tabular text-[#0F172A]">Flash Lite</code>
+                          </div>
+                        </div>
+                        <button
+                          id="btn-copy-prompt-curation"
+                          type="button"
+                          onClick={() => handleCopy('prompt_curation', curationPrompt)}
+                          className="shrink-0 inline-flex items-center gap-1 rounded-md border border-[#D4CFC4] bg-white px-2.5 py-1 text-[11px] font-medium text-[#0F172A] hover:bg-[#F4F1EA] transition cursor-pointer"
+                        >
+                          {copiedKey === 'prompt_curation' ? (
+                            <>
+                              <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                              <span>已复制</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>复制任务 A</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      <div className="px-3.5 py-2 bg-amber-50/60 border-b border-[#E4E0D8] text-[11px] text-amber-950">
+                        提示：采用每小时调度时，建议前往「AGY 运维与冷存」将 AGY 心跳超时告警阈值调至{' '}
+                        <strong className="font-mono-tabular">95</strong> 分钟。
+                      </div>
+                      <pre className="p-3.5 text-[11.5px] leading-relaxed text-[#1E293B] font-mono-tabular whitespace-pre-wrap break-words overflow-x-auto max-h-44 overflow-y-auto">
+                        {curationPrompt}
+                      </pre>
+                    </div>
 
-                  <pre className="pr-24 text-[11.5px] leading-relaxed text-[#1E293B] font-mono-tabular whitespace-pre-wrap break-words overflow-x-auto max-h-56 overflow-y-auto">
-                    {guideTab === 'automation' ? automationPrompt : cliCommand}
-                  </pre>
-                </div>
+                    {/* Task B: Daily Google Drive Lossless Cold Backup Prompt */}
+                    <div className="rounded-lg border border-[#E4E0D8] bg-[#F7F5F0] overflow-hidden">
+                      <div className="px-3.5 py-2.5 border-b border-[#E4E0D8] bg-[#F0EDE6]/80 flex flex-wrap items-center justify-between gap-2">
+                        <div className="space-y-0.5 min-w-0">
+                          <div className="text-xs font-semibold text-[#0F172A]">
+                            任务 B：每日 Google Drive 无损冷存备份 Prompt
+                          </div>
+                          <div className="text-[11px] text-[#475569]">
+                            Automations 调度选 <code className="font-mono-tabular text-[#0F172A]">Daily</code>（东八区{' '}
+                            <code className="font-mono-tabular text-[#0F172A]">01:30</code>）· 模型选{' '}
+                            <code className="font-mono-tabular text-[#0F172A]">Flash Lite</code>
+                          </div>
+                        </div>
+                        <button
+                          id="btn-copy-prompt-backup"
+                          type="button"
+                          onClick={() => handleCopy('prompt_backup', backupPrompt)}
+                          className="shrink-0 inline-flex items-center gap-1 rounded-md border border-[#D4CFC4] bg-white px-2.5 py-1 text-[11px] font-medium text-[#0F172A] hover:bg-[#F4F1EA] transition cursor-pointer"
+                        >
+                          {copiedKey === 'prompt_backup' ? (
+                            <>
+                              <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                              <span>已复制</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>复制任务 B</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      <pre className="p-3.5 text-[11.5px] leading-relaxed text-[#1E293B] font-mono-tabular whitespace-pre-wrap break-words overflow-x-auto max-h-44 overflow-y-auto">
+                        {backupPrompt}
+                      </pre>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    <p className="text-xs text-[#475569] leading-relaxed">
+                      在任意安装了 agy CLI 的电脑或服务器上运行下方命令，即可全自动完成智能精炼与 Google Drive 每日无损冷存归档。
+                    </p>
+
+                    <div className="relative rounded-lg border border-[#E4E0D8] bg-[#F7F5F0] p-4">
+                      <button
+                        type="button"
+                        onClick={() => handleCopy('cli', cliCommand)}
+                        className="absolute right-3 top-3 inline-flex items-center gap-1 rounded-md border border-[#D4CFC4] bg-white px-2.5 py-1 text-[11px] font-medium text-[#0F172A] hover:bg-[#F4F1EA] transition cursor-pointer"
+                      >
+                        {copiedKey === 'cli' ? (
+                          <>
+                            <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                            <span>已复制</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>一键复制</span>
+                          </>
+                        )}
+                      </button>
+
+                      <pre className="pr-24 text-[11.5px] leading-relaxed text-[#1E293B] font-mono-tabular whitespace-pre-wrap break-words overflow-x-auto max-h-56 overflow-y-auto">
+                        {cliCommand}
+                      </pre>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Step 3: Cron & Worker Tokens */}
