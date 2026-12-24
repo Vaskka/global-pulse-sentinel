@@ -1,0 +1,29 @@
+# Keep node_modules/, dist/, firebase-applet-config.json, package.json, server.js, src/server/
+# Do NOT include .gitignore here because Cloud Run needs dist/, node_modules/, and firebase-applet-config.json.
+
+.git/
+.gitignore
+.github/
+tests/
+scripts/
+src/client/
+.env*
+.venv/
+venv/
+__pycache__/
+*.pyc
+.next/cache/
+node_modules/.cache/
+node_modules/firebase/
+node_modules/lucide-react/
+node_modules/react/
+node_modules/react-dom/
+node_modules/@firebase/firestore/
+node_modules/@firebase/auth/
+.cache/
+.turbo/
+coverage/
+*.map
+*.d.ts
+*.tsbuildinfo
+.DS_Store

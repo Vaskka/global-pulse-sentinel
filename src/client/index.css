@@ -1,0 +1,149 @@
+@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,500;0,6..72,600;1,6..72,400&family=Noto+Sans+SC:wght@400;500;600;700&family=Noto+Serif+SC:wght@600;700&display=swap');
+@import "tailwindcss";
+
+:root {
+  --paper-canvas: #F7F5F0;
+  --paper-surface: #FFFEFC;
+  --paper-well: #F0EDE6;
+  --paper-hover: #F5F2EB;
+  --ink-primary: #0F172A;
+  --ink-secondary: #334155;
+  --ink-muted: #64748B;
+  --ink-subtle: #94A3B8;
+  --hairline: #E4E0D8;
+  --hairline-strong: #D4CFC4;
+}
+
+/* Override dark body classes from index.html for editorial warm-paper workstation */
+html,
+body {
+  background-color: var(--paper-canvas);
+  color: var(--ink-primary);
+  font-family: 'Noto Sans SC', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+#root {
+  min-height: 100vh;
+  background-color: var(--paper-canvas);
+  color: var(--ink-primary);
+}
+
+.font-editorial {
+  font-family: 'Newsreader', 'Noto Serif SC', 'Songti SC', Georgia, 'Times New Roman', serif;
+  letter-spacing: -0.015em;
+}
+
+.font-mono-tabular {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.editorial-sheet {
+  background-color: var(--paper-surface);
+  border: 1px solid var(--hairline);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.035), 0 1px 1px rgba(15, 23, 42, 0.02);
+}
+
+.editorial-well {
+  background-color: var(--paper-well);
+  border: 1px solid var(--hairline);
+}
+
+/* Official Google Sign-In / Authorization Button Styling */
+.gsi-material-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.75rem;
+  min-height: 40px;
+  padding: 0.55rem 1.1rem;
+  border-radius: 6px;
+  border: 1px solid #747775;
+  background-color: #FFFFFF;
+  color: #1F1F1F;
+  font-family: 'Roboto', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 0.875rem;
+  font-weight: 500;
+  line-height: 1.25rem;
+  letter-spacing: 0.01em;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+  cursor: pointer;
+  transition: background-color 150ms ease, box-shadow 150ms ease, border-color 150ms ease, transform 120ms ease;
+}
+
+.gsi-material-button:hover:not(:disabled) {
+  background-color: #F8FAFC;
+  border-color: #5E6260;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.12);
+}
+
+.gsi-material-button:active:not(:disabled) {
+  background-color: #F1F5F9;
+  transform: translateY(0.5px);
+}
+
+.gsi-material-button:focus-visible {
+  outline: 2px solid #1E293B;
+  outline-offset: 2px;
+}
+
+.gsi-material-button:disabled {
+  opacity: 0.58;
+  cursor: not-allowed;
+}
+
+/* Refined range slider for score filter */
+input[type='range'].editorial-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 999px;
+  background: #DCD7CC;
+  outline: none;
+}
+
+input[type='range'].editorial-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 999px;
+  background: #0F172A;
+  border: 2px solid #FFFEFC;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.25);
+  cursor: pointer;
+  transition: transform 120ms ease;
+}
+
+input[type='range'].editorial-range::-webkit-slider-thumb:hover {
+  transform: scale(1.1);
+}
+
+input[type='range'].editorial-range::-moz-range-thumb {
+  width: 15px;
+  height: 15px;
+  border-radius: 999px;
+  background: #0F172A;
+  border: 2px solid #FFFEFC;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.25);
+  cursor: pointer;
+}
+
+/* Subtle fade-in for view switches and drawers */
+@keyframes editorialFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-editorial-in {
+  animation: editorialFadeIn 180ms ease-out both;
+}

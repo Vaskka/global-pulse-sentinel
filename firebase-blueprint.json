@@ -1,0 +1,265 @@
+{
+  "entities": {
+    "RawBatch": {
+      "title": "RawBatch",
+      "description": "100% lossless batch of unique newly discovered raw intelligence items (including filtered-out noise items with filterPassed=false) awaiting Google Drive cold archive before retention purge.",
+      "type": "object",
+      "properties": {
+        "batchId": { "type": "string", "maxLength": 128 },
+        "dateKey": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "itemCount": { "type": "integer" },
+        "passedCount": { "type": "integer" },
+        "filteredCount": { "type": "integer" },
+        "coldArchived": { "type": "boolean" },
+        "archivedAt": { "type": "string", "maxLength": 64 },
+        "items": { "type": "array" }
+      },
+      "required": ["batchId", "dateKey", "createdAt", "itemCount", "coldArchived", "items"]
+    },
+    "PendingCluster": {
+      "title": "PendingCluster",
+      "description": "Pre-filtered and TF-IDF/Jaccard-clustered multi-source candidate event waiting for AGY curation or algorithmic fallback promotion.",
+      "type": "object",
+      "properties": {
+        "clusterId": { "type": "string", "maxLength": 128 },
+        "dateKey": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "domain": { "type": "string", "enum": ["tech_ai", "geopolitics", "macro_finance", "science"] },
+        "status": { "type": "string", "enum": ["pending", "curated", "fallback_promoted"] },
+        "algoScore": { "type": "number" },
+        "algoTitle": { "type": "string", "maxLength": 300 },
+        "algoSummary": { "type": "string", "maxLength": 1000 },
+        "fastTrackBreaking": { "type": "boolean" },
+        "boostSignals": { "type": "array" },
+        "sources": { "type": "array" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "curatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["clusterId", "dateKey", "domain", "status", "algoScore", "algoTitle", "sources", "createdAt"]
+    },
+    "CuratedEvent": {
+      "title": "CuratedEvent",
+      "description": "Curated intelligence event produced by AGY subscription worker or deterministic algorithmic fallback, displayed in the private console and pushed via Feishu.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "dateKey": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "domain": { "type": "string", "enum": ["tech_ai", "geopolitics", "macro_finance", "science"] },
+        "titleZh": { "type": "string", "maxLength": 300 },
+        "summaryZh": { "type": "string", "maxLength": 2000 },
+        "algoTitle": { "type": "string", "maxLength": 300 },
+        "algoSummary": { "type": "string", "maxLength": 1000 },
+        "importanceScore": { "type": "number" },
+        "algoScore": { "type": "number" },
+        "tags": { "type": "array" },
+        "isBreaking": { "type": "boolean" },
+        "breakingPushed": { "type": "boolean" },
+        "deferredToMorning": { "type": "boolean" },
+        "curatedBy": { "type": "string", "enum": ["agy", "algo_fallback"] },
+        "starred": { "type": "boolean" },
+        "coldArchived": { "type": "boolean" },
+        "clusterIds": { "type": "array" },
+        "sources": { "type": "array" },
+        "publishedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "dateKey", "domain", "titleZh", "summaryZh", "importanceScore", "curatedBy", "createdAt"]
+    },
+    "DigestBriefing": {
+      "title": "DigestBriefing",
+      "description": "Morning or evening think-tank intelligence briefing assembled from curated events and overnight deferred breaking alerts.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "periodKey": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}-(morning|evening)$" },
+        "dateKey": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "slot": { "type": "string", "enum": ["morning", "evening"] },
+        "overviewZh": { "type": "string", "maxLength": 2000 },
+        "overnightBreaking": { "type": "array" },
+        "domains": { "type": "object" },
+        "totalEvents": { "type": "integer" },
+        "curatedMode": { "type": "string", "maxLength": 64 },
+        "feishuPushed": { "type": "boolean" },
+        "pushedAt": { "type": "string", "maxLength": 64 },
+        "coldArchived": { "type": "boolean" },
+        "healthSummary": { "type": "object" },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "periodKey", "dateKey", "slot", "overviewZh", "domains", "createdAt"]
+    },
+    "ColdBackupRecord": {
+      "title": "ColdBackupRecord",
+      "description": "Daily Google Drive lossless cold archive ledger entry with SHA-256 verification metadata.",
+      "type": "object",
+      "properties": {
+        "dateKey": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "status": { "type": "string", "enum": ["archived", "pending", "failed"] },
+        "driveFolderId": { "type": "string", "maxLength": 256 },
+        "driveFolderUrl": { "type": "string", "maxLength": 2048 },
+        "drivePath": { "type": "string", "maxLength": 256 },
+        "rawItemCount": { "type": "integer" },
+        "curatedEventCount": { "type": "integer" },
+        "digestCount": { "type": "integer" },
+        "totalSizeBytes": { "type": "integer" },
+        "files": { "type": "array" },
+        "manifestSha256": { "type": "string", "maxLength": 128 },
+        "archivedBy": { "type": "string", "maxLength": 64 },
+        "archivedAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["dateKey", "status", "archivedAt"]
+    },
+    "IntelligenceSource": {
+      "title": "IntelligenceSource",
+      "description": "Configured RSS/Atom/API intelligence feed with polling cadence, authority weight, ETag cache, and circuit-breaker health.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 200 },
+        "domain": { "type": "string", "enum": ["tech_ai", "geopolitics", "macro_finance", "science"] },
+        "type": { "type": "string", "enum": ["rss", "hackernews", "gdelt", "arxiv", "google_news"] },
+        "url": { "type": "string", "maxLength": 2048 },
+        "intervalMinutes": { "type": "integer" },
+        "authorityWeight": { "type": "number" },
+        "language": { "type": "string", "maxLength": 32 },
+        "enabled": { "type": "boolean" },
+        "isCustom": { "type": "boolean" },
+        "etag": { "type": "string", "maxLength": 256 },
+        "lastModified": { "type": "string", "maxLength": 128 },
+        "lastFetchedAt": { "type": "string", "maxLength": 64 },
+        "lastSuccessAt": { "type": "string", "maxLength": 64 },
+        "lastError": { "type": "string", "maxLength": 500 },
+        "consecutiveFailures": { "type": "integer" },
+        "backoffUntil": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "name", "domain", "type", "url", "intervalMinutes", "authorityWeight", "enabled"]
+    },
+    "FilterRulesConfig": {
+      "title": "FilterRulesConfig",
+      "description": "Noise blacklist and high-signal boost rules applied during deterministic local pre-filtering.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "blacklistPatterns": { "type": "array" },
+        "boostPatterns": { "type": "array" },
+        "customKeywords": { "type": "array" },
+        "customBlacklist": { "type": "array" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["blacklistPatterns", "boostPatterns", "customKeywords", "customBlacklist"]
+    },
+    "AppSettings": {
+      "title": "AppSettings",
+      "description": "Global schedule, quiet hours, breaking threshold, AGY watchdog timeout, retention policy, and Google Drive archive target.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "timeZone": { "type": "string", "maxLength": 64 },
+        "morningTime": { "type": "string", "pattern": "^[0-9]{2}:[0-9]{2}$" },
+        "eveningTime": { "type": "string", "pattern": "^[0-9]{2}:[0-9]{2}$" },
+        "breakingThreshold": { "type": "number" },
+        "quietStart": { "type": "string", "pattern": "^[0-9]{2}:[0-9]{2}$" },
+        "quietEnd": { "type": "string", "pattern": "^[0-9]{2}:[0-9]{2}$" },
+        "agyHeartbeatTimeoutMinutes": { "type": "integer" },
+        "breakingFallbackDelayMinutes": { "type": "integer" },
+        "rawRetentionDays": { "type": "integer" },
+        "lowScoreRetentionDays": { "type": "integer" },
+        "highScoreThreshold": { "type": "number" },
+        "driveFolderId": { "type": "string", "maxLength": 256 },
+        "driveFolderUrl": { "type": "string", "maxLength": 2048 },
+        "agyMode": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["timeZone", "morningTime", "eveningTime", "breakingThreshold", "quietStart", "quietEnd"]
+    },
+    "RunLogEntry": {
+      "title": "RunLogEntry",
+      "description": "Operational audit trail entry for scheduled ticks, AGY submissions, quota alerts, pushes, cold backups, and safe purges.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["ok", "warning", "error"] },
+        "message": { "type": "string", "maxLength": 1000 },
+        "details": { "type": "object" },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "type", "status", "message", "createdAt"]
+    },
+    "SystemState": {
+      "title": "SystemState",
+      "description": "Server-only internal coordination documents (scheduler_lock, dedup_index, agy_worker_health, retention_state).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["updatedAt"]
+    },
+    "ServerSecrets": {
+      "title": "ServerSecrets",
+      "description": "Server-only sensitive credentials (Feishu webhook URL, signing secret, Cron secret, Worker secret, OAuth client ID). Strictly inaccessible to browser clients.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "feishuWebhookUrl": { "type": "string", "maxLength": 2048 },
+        "feishuSecret": { "type": "string", "maxLength": 256 },
+        "cronSecret": { "type": "string", "maxLength": 256 },
+        "workerSecret": { "type": "string", "maxLength": 256 },
+        "googleClientId": { "type": "string", "maxLength": 256 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["updatedAt"]
+    }
+  },
+  "firestore": {
+    "/raw_batches/{batchId}": {
+      "schema": "RawBatch",
+      "description": "Server-only lossless raw item batches awaiting cold archive."
+    },
+    "/pending_clusters/{clusterId}": {
+      "schema": "PendingCluster",
+      "description": "Server-only pre-filtered clusters queued for AGY curation or algorithmic fallback."
+    },
+    "/events/{eventId}": {
+      "schema": "CuratedEvent",
+      "description": "Curated multi-domain intelligence events (verified owner read-only; backend Admin SDK writes)."
+    },
+    "/digests/{digestId}": {
+      "schema": "DigestBriefing",
+      "description": "Morning and evening think-tank digests (verified owner read-only; backend Admin SDK writes)."
+    },
+    "/cold_backups/{dateKey}": {
+      "schema": "ColdBackupRecord",
+      "description": "Daily Google Drive lossless archive ledger (verified owner read-only; backend Admin SDK writes)."
+    },
+    "/sources/{sourceId}": {
+      "schema": "IntelligenceSource",
+      "description": "Configured global intelligence sources and health status (verified owner read-only; backend Admin SDK writes)."
+    },
+    "/filter_rules/{ruleId}": {
+      "schema": "FilterRulesConfig",
+      "description": "Blacklist and boost keyword filter rules (verified owner read-only; backend Admin SDK writes)."
+    },
+    "/app_settings/{settingId}": {
+      "schema": "AppSettings",
+      "description": "Schedule, quiet hours, watchdog, retention, and archive settings (verified owner read-only; backend Admin SDK writes)."
+    },
+    "/run_logs/{logId}": {
+      "schema": "RunLogEntry",
+      "description": "Operational run logs (verified owner read-only; backend Admin SDK writes)."
+    },
+    "/system_state/{stateId}": {
+      "schema": "SystemState",
+      "description": "Server-only internal locks, dedup index, and AGY worker health state."
+    },
+    "/server_secrets/{secretId}": {
+      "schema": "ServerSecrets",
+      "description": "Server-only Feishu webhook and API bearer tokens."
+    }
+  }
+}

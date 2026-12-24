@@ -1,0 +1,68 @@
+name: Global Pulse Sentinel Cron Heartbeat
+
+on:
+  schedule:
+    # 5-minute 7x24 heartbeat driving ingestion, breaking alerts, digests, watchdog, and safe retention purge
+    - cron: '*/5 * * * *'
+    # Monthly keepalive on the 1st of every month (00:00 UTC) so GitHub Actions never auto-disables after 60 days of repo inactivity
+    - cron: '0 0 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  heartbeat:
+    name: Trigger 5-Minute Intelligence Tick
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '*/5 * * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    concurrency:
+      group: global-pulse-cron-heartbeat
+      cancel-in-progress: false
+    steps:
+      - name: Call Cloud Run /api/cron/tick
+        env:
+          CRON_ENDPOINT_URL: ${{ secrets.CRON_ENDPOINT_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CRON_ENDPOINT_URL}" ] || [ -z "${CRON_SECRET}" ]; then
+            echo "ERROR: Both CRON_ENDPOINT_URL and CRON_SECRET repository secrets must be configured." >&2
+            exit 1
+          fi
+          curl -sS -X POST "${CRON_ENDPOINT_URL}" \
+            -H "Authorization: Bearer ${CRON_SECRET}" \
+            -H "Content-Type: application/json" \
+            -H "User-Agent: GlobalPulseSentinel-Actions/1.0" \
+            -d '{"trigger":"github_actions_cron"}' \
+            --retry 2 \
+            --retry-delay 5 \
+            --max-time 120 \
+            --fail-with-body
+          echo ""
+
+  monthly-keepalive:
+    name: Monthly Workflow Keepalive
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 0 1 * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Refresh workflow enabled state via GitHub REST API
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          curl -sS -X PUT \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/cron-heartbeat.yml/enable" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            --retry 2 \
+            --max-time 30 \
+            --fail-with-body
+          echo "Keepalive succeeded for ${GITHUB_REPOSITORY}/cron-heartbeat.yml."

@@ -1,0 +1,19 @@
+# Dependencies and build output
+node_modules/
+dist/
+coverage/
+
+# Environment, secrets, and Firebase/GCP project identifiers
+.env
+.env*
+.firebaserc
+firebase-applet-config.json
+service-account*.json
+*.pem
+*.key
+
+# OS and tooling
+.DS_Store
+*.log
+.cache/
+.turbo/

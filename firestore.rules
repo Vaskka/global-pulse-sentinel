@@ -1,0 +1,96 @@
+rules_version = '2';
+
+// Assumed Data Model (Single-Owner Private Intelligence Workstation):
+// - /server_secrets/{secretId}: Server-only credentials (feishuWebhookUrl, feishuSecret, cronSecret, workerSecret, googleClientId). Never exposed to browser clients.
+// - /system_state/{stateId}: Server-only internal locks, rolling dedup index, retention state, and AGY worker health.
+// - /raw_batches/{batchId}: Server-only 100% lossless raw ingestion batches awaiting cold archive.
+// - /pending_clusters/{clusterId}: Server-only pre-filtered clusters queued for AGY worker or algorithmic fallback.
+// - /events/{eventId}: Curated intelligence events (id, dateKey, domain, titleZh, summaryZh, importanceScore, curatedBy, starred, coldArchived, sources, createdAt, updatedAt).
+// - /digests/{digestId}: Morning/evening briefings (id, periodKey, dateKey, slot, overviewZh, overnightBreaking, domains, feishuPushed, coldArchived, createdAt).
+// - /cold_backups/{dateKey}: Daily Google Drive lossless archive ledger (dateKey, status, driveFolderId, files, manifestSha256, archivedAt).
+// - /sources/{sourceId}: Configured intelligence feeds & health status (id, name, domain, type, url, intervalMinutes, authorityWeight, enabled).
+// - /filter_rules/{ruleId}: Blacklist & boost pattern lists (blacklistPatterns, boostPatterns, customKeywords, customBlacklist).
+// - /app_settings/{settingId}: Schedule, quiet hours, threshold, watchdog, retention, and Drive folder settings.
+// - /run_logs/{logId}: Operational execution log entries (id, type, status, message, details, createdAt).
+//
+// Access Matrix:
+// - Principal: Single verified owner ONLY (request.auth != null && request.auth.token.email_verified == true && request.auth.token.email == 'vaskka.dev@gmail.com').
+// - /server_secrets, /system_state, /raw_batches, /pending_clusters: get/list/create/update/delete -> DENY ALL clients (Express firebase-admin backend only).
+// - /events, /digests, /cold_backups, /sources, /filter_rules, /app_settings, /run_logs:
+//     get/list -> Verified owner ONLY (supports real-time Firestore SDK onSnapshot listeners gated behind owner login).
+//     create/update/delete -> DENY ALL clients (all mutations go through owner-verified /api/admin/* Express routes using firebase-admin).
+// - All other paths -> Default DENY ALL.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isVerifiedOwner() {
+      return isAuthenticated()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == 'vaskka.dev@gmail.com';
+    }
+
+    // Server-only collections: strictly inaccessible from browser SDKs.
+    match /server_secrets/{secretId} {
+      allow read, write: if false;
+    }
+
+    match /system_state/{stateId} {
+      allow read, write: if false;
+    }
+
+    match /raw_batches/{batchId} {
+      allow read, write: if false;
+    }
+
+    match /pending_clusters/{clusterId} {
+      allow read, write: if false;
+    }
+
+    // Owner-readable, backend-mutated collections:
+    // Browser client reads via authenticated Firestore SDK listeners;
+    // all mutations are enforced server-side via /api/admin/* (firebase-admin).
+    match /events/{eventId} {
+      allow get, list: if isVerifiedOwner();
+      allow create, update, delete: if false;
+    }
+
+    match /digests/{digestId} {
+      allow get, list: if isVerifiedOwner();
+      allow create, update, delete: if false;
+    }
+
+    match /cold_backups/{dateKey} {
+      allow get, list: if isVerifiedOwner();
+      allow create, update, delete: if false;
+    }
+
+    match /sources/{sourceId} {
+      allow get, list: if isVerifiedOwner();
+      allow create, update, delete: if false;
+    }
+
+    match /filter_rules/{ruleId} {
+      allow get, list: if isVerifiedOwner();
+      allow create, update, delete: if false;
+    }
+
+    match /app_settings/{settingId} {
+      allow get, list: if isVerifiedOwner();
+      allow create, update, delete: if false;
+    }
+
+    match /run_logs/{logId} {
+      allow get, list: if isVerifiedOwner();
+      allow create, update, delete: if false;
+    }
+
+    // Explicit default deny for any unspecified collection or nested subcollection.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

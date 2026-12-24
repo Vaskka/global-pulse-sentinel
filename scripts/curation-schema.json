@@ -1,0 +1,81 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "GlobalPulseCurationResult",
+  "description": "Structured JSON output schema for AGY headless curation of pending global intelligence clusters.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["events", "digestOverviewZh"],
+  "properties": {
+    "events": {
+      "type": "array",
+      "description": "Curated, cross-source deduplicated Chinese intelligence events synthesized from pending clusters.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "clusterIds",
+          "domain",
+          "titleZh",
+          "summaryZh",
+          "importanceScore",
+          "tags",
+          "isBreaking"
+        ],
+        "properties": {
+          "clusterIds": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "All pending clusterId strings merged into this event."
+          },
+          "domain": {
+            "type": "string",
+            "enum": ["tech_ai", "geopolitics", "macro_finance", "science"],
+            "description": "Primary domain classification."
+          },
+          "titleZh": {
+            "type": "string",
+            "minLength": 4,
+            "maxLength": 120,
+            "description": "Concise, high-signal Chinese headline in think-tank briefing style."
+          },
+          "summaryZh": {
+            "type": "string",
+            "minLength": 15,
+            "maxLength": 600,
+            "description": "2-3 sentence Chinese summary covering core facts, figures/entities, and strategic impact."
+          },
+          "importanceScore": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 10,
+            "description": "Global impact score from 1.0 to 10.0 (>= 8.5 warrants real-time breaking alert)."
+          },
+          "tags": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 6,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32
+            },
+            "description": "1-6 crisp topical tags."
+          },
+          "isBreaking": {
+            "type": "boolean",
+            "description": "True only for genuinely major global developments (typically importanceScore >= 8.5)."
+          }
+        }
+      }
+    },
+    "digestOverviewZh": {
+      "type": ["string", "null"],
+      "maxLength": 800,
+      "description": "2-4 sentence cross-domain executive summary ('全球核心脉络') when needsDigestOverview is true; null otherwise."
+    }
+  }
+}
