@@ -128,6 +128,14 @@ export default function SetupWizard({
     return window.location.origin;
   }, []);
 
+  const originHost = useMemo(() => {
+    try {
+      return new URL(originUrl).host || '<你的服务域名>';
+    } catch {
+      return '<你的服务域名>';
+    }
+  }, [originUrl]);
+
   const cronMasked =
     secrets?.cronSecretMasked ||
     secrets?.masked?.cronSecret ||
@@ -166,45 +174,47 @@ export default function SetupWizard({
   }, [feishuConfigured, savedMode, webhookMasked, secrets]);
 
   const curationPrompt = useMemo(() => {
-    const tokenHint = revealedTokens?.workerSecret || '<替换为你的WORKER_SECRET>';
     return `请执行一次全球情报哨兵的语料精炼任务（单次执行完毕即结束）：
-1. 使用 curl 调用 GET ${originUrl}/api/worker/pending-batches（请求头 Authorization: Bearer ${tokenHint}）原子认领本批次待分析聚类（返回含 batchId、shouldRunLlm、clusters、needsDigestOverview、targetDigestSlot、targetPeriodKey、recentEvents）。
+1. 使用 curl 执行 GET 请求原子认领本批次待分析聚类：
+   curl -fsS -H "Authorization: Bearer $GPS_WORKER_SECRET" "${originUrl}/api/worker/pending-batches"
+   （返回含 batchId、shouldRunLlm、clusters、needsDigestOverview、targetDigestSlot、targetPeriodKey、recentEvents）
 2. 若返回 shouldRunLlm === false，或 clusters 为空且 needsDigestOverview === false，请直接结束本次任务，不要进行任何模型分析，避免消耗订阅额度。
 3. 严格按「100% 纯中文 + 飞书窄屏极致浓缩」标准，将本批次 clusters 整理为严格 JSON 结果，务必原样回传第1步返回的 batchId、targetDigestSlot、targetPeriodKey，并生成：
    - events：合并同一事件的多源聚类，每条包含 clusterIds、domain（tech_ai / geopolitics / macro_finance / science）、titleZh（严格 12–22 个汉字的极简纯中文标题，除 OpenAI / Fed / NASA 等必要专有名词外，禁止夹杂英文句子）、summaryZh（严格 1 句高度浓缩的中文，<= 45 字，一句话说清核心事实与关键影响，适配飞书窄屏一屏速览，禁止写长段）、importanceScore（1.0-10.0）、tags（最多 3 个简短中文标签）、isBreaking（>=8.5 且具有重大即时冲击）
    - discardedClusterIds：明确低价值或噪音聚类的 ID 列表（未入选 events 的同批次聚类也会自动标记丢弃，不会反复入队）
    - digestOverviewZh：仅当 needsDigestOverview === true 时，结合 recentEvents 严格输出 3 条分点浓缩脉络（每条以「• 」开头、严格 <= 32 字，换行分隔，一眼看懂全球大势），否则填 null
-4. 使用 curl 将上述 JSON 以 POST 发送至 ${originUrl}/api/worker/submit-results（请求头 Authorization: Bearer ${tokenHint}，Content-Type: application/json），确保严格幂等与整批消费不重复。
-5. 如遇到订阅额度耗尽、限流或执行异常，立即使用 curl POST 至 ${originUrl}/api/worker/report-status（携带相同 Bearer Token），请求体发送 {"status":"quota_exhausted","batchId":"第1步返回的batchId","message":"AGY 订阅额度触顶"}，以便服务端立即释放该批次租约、发送飞书告警并切换至算法兜底模式。`;
-  }, [originUrl, revealedTokens]);
+4. 使用 curl 将上述 JSON 以 POST 提交至 ${originUrl}/api/worker/submit-results（请求头 -H "Authorization: Bearer $GPS_WORKER_SECRET" -H "Content-Type: application/json"），确保严格幂等与整批消费不重复。
+5. 如遇到订阅额度耗尽、限流或执行异常，立即使用 curl POST 至 ${originUrl}/api/worker/report-status（同样使用 -H "Authorization: Bearer $GPS_WORKER_SECRET" -H "Content-Type: application/json"），请求体发送 {"status":"quota_exhausted","batchId":"第1步返回的batchId","message":"AGY 订阅额度触顶"}，以便服务端立即释放该批次租约、发送飞书告警并切换至算法兜底模式。`;
+  }, [originUrl]);
 
   const backupPrompt = useMemo(() => {
-    const tokenHint = revealedTokens?.workerSecret || '<替换为你的WORKER_SECRET>';
     const trimmedFolderId = String(driveFolderId || '').trim();
     const driveFolderHint = trimmedFolderId
       ? `（根目录 ID 为 ${trimmedFolderId}，若年份或月份子目录不存在则先创建）`
       : '（自动查找或创建根目录 GlobalPulse-Archive 及 YYYY/MM 子目录）';
     return `请执行一次全球情报哨兵的 Google Drive 100% 无损冷存备份任务（单次执行完毕即结束）：
-1. 使用 curl 调用 GET ${originUrl}/api/worker/cold-backup/pending-dates（请求头 Authorization: Bearer ${tokenHint}）查询尚未完成冷存归档的历史日期列表；若返回日期列表为空，直接结束本次任务。
+1. 使用 curl 查询尚未完成冷存归档的历史日期列表：
+   curl -fsS -H "Authorization: Bearer $GPS_WORKER_SECRET" "${originUrl}/api/worker/cold-backup/pending-dates"
+   若返回日期列表为空，直接结束本次任务。
 2. 逐个遍历第1步返回的待归档日期（记为当前日期 dateKey，格式 YYYY-MM-DD）：
-   - 使用 curl 调用 GET ${originUrl}/api/worker/cold-backup/export?date=当前待归档日期（携带相同 Bearer Token）获取当日无损压缩归档包（含原始抓取 .jsonl.gz、精炼事件 .jsonl.gz、简报 JSON/MD 及 manifest 校验清单）
+   - 使用 curl 调用 GET "${originUrl}/api/worker/cold-backup/export?date=当前待归档日期"（携带 -H "Authorization: Bearer $GPS_WORKER_SECRET"）获取当日无损压缩归档包（含原始抓取 .jsonl.gz、精炼事件 .jsonl.gz、简报 JSON/MD 及 manifest 校验清单）
    - 在本地解码各文件 base64 内容并逐一校验 SHA-256 与返回摘要完全一致
    - 使用 gdrive CLI 将全部归档文件上传至 Google Drive 的 GlobalPulse-Archive/YYYY/MM/ 目录${driveFolderHint}
-3. 每个日期的所有文件上传并校验成功后，使用 curl POST 至 ${originUrl}/api/worker/cold-backup/ack（携带相同 Bearer Token），回传该日期的 dateKey、driveFolderId、driveFolderUrl、files（每文件含 filename、driveFileId、sha256、sizeBytes、recordCount）及 manifestSha256，确认冷存落盘以解锁安全留存清理。`;
-  }, [originUrl, revealedTokens, driveFolderId]);
+3. 每个日期的所有文件上传并校验成功后，使用 curl POST 至 ${originUrl}/api/worker/cold-backup/ack（携带 -H "Authorization: Bearer $GPS_WORKER_SECRET" -H "Content-Type: application/json"），回传该日期的 dateKey、driveFolderId、driveFolderUrl、files（每文件含 filename、driveFileId、sha256、sizeBytes、recordCount）及 manifestSha256，确认冷存落盘以解锁安全留存清理。`;
+  }, [originUrl, driveFolderId]);
 
   const cliCommand = useMemo(() => {
-    const tokenHint = revealedTokens?.workerSecret || '<替换为你的WORKER_SECRET>';
-    return `# 1. 执行一次 AGY 订阅端无头精炼（可加入系统定时任务或 crontab）
+    return `# 可先导出环境变量：export GPS_WORKER_SECRET="<你的 WORKER_SECRET>"
+# 1. 执行一次 AGY 订阅端无头精炼（可加入系统定时任务或 crontab）
 SERVICE_URL="${originUrl}" \\
-WORKER_SECRET="${tokenHint}" \\
+WORKER_SECRET="$GPS_WORKER_SECRET" \\
 node scripts/agy-headless-worker.mjs
 
 # 2. 执行每日 Google Drive 100% 无损冷存归档
 SERVICE_URL="${originUrl}" \\
-WORKER_SECRET="${tokenHint}" \\
+WORKER_SECRET="$GPS_WORKER_SECRET" \\
 node scripts/agy-headless-worker.mjs --backup`;
-  }, [originUrl, revealedTokens]);
+  }, [originUrl]);
 
   async function handleCopy(key, text) {
     try {
@@ -917,8 +927,83 @@ node scripts/agy-headless-worker.mjs --backup`;
                 {guideTab === 'automation' ? (
                   <div className="space-y-3">
                     <p className="text-xs text-[#475569] leading-relaxed">
-                      在 Antigravity 网页端 <code className="font-mono-tabular text-[#0F172A]">/automation</code> 中分别创建以下两条单次执行工作流（执行频率由 Automations 界面控制，提示词本身不含频率前缀）。先点击下方「轮换 Worker Token」将自动回填真实 <code className="font-mono-tabular text-[#0F172A]">WORKER_SECRET</code>，其余运行时动态字段（如 batchId、待归档日期）无需手动修改。
+                      在 Antigravity 网页端 <code className="font-mono-tabular text-[#0F172A]">/automation</code> 中分别创建以下两条单次执行工作流（执行频率由 Automations 界面控制，提示词本身不含频率前缀与明文密钥；运行时动态字段如 batchId、待归档日期无需手动修改）。
                     </p>
+
+                    {/* Prerequisite: Global Network Secret Setup Card */}
+                    <div className="rounded-lg border border-indigo-200/80 bg-indigo-50/45 p-3.5 space-y-2.5">
+                      <div className="space-y-0.5">
+                        <div className="text-xs font-semibold text-[#0F172A]">
+                          前置 1 步：在 Antigravity 添加全局 Network Secret（放行域名 + 安全注入密钥）
+                        </div>
+                        <p className="text-[11px] text-[#475569] leading-relaxed">
+                          路径：<code className="font-mono-tabular text-[#0F172A]">Settings → Environments → Network secrets → + Add secret</code>（选 Global 全局；同时确认{' '}
+                          <code className="font-mono-tabular text-[#0F172A]">Settings → Permissions → Remote</code> 为{' '}
+                          <code className="font-mono-tabular text-[#0F172A]">Turbo</code>）
+                        </p>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div className="flex items-center justify-between gap-2 rounded-md border border-[#E4E0D8] bg-white px-2.5 py-1.5">
+                          <div className="min-w-0">
+                            <div className="text-[10px] font-medium text-[#64748B]">Allowed hosts</div>
+                            <code className="block font-mono-tabular text-[11px] font-medium text-[#0F172A] truncate">
+                              {originHost}
+                            </code>
+                          </div>
+                          <button
+                            id="btn-copy-allowed-host"
+                            type="button"
+                            onClick={() => handleCopy('allowed_host', originHost)}
+                            className="shrink-0 inline-flex items-center gap-1 rounded border border-[#D4CFC4] bg-[#F7F5F0] px-2 py-1 text-[10.5px] font-medium text-[#0F172A] hover:bg-[#EFECE4] transition cursor-pointer"
+                          >
+                            {copiedKey === 'allowed_host' ? (
+                              <>
+                                <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
+                                <span>已复制</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3 w-3" aria-hidden="true" />
+                                <span>复制</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 rounded-md border border-[#E4E0D8] bg-white px-2.5 py-1.5">
+                          <div className="min-w-0">
+                            <div className="text-[10px] font-medium text-[#64748B]">Env var</div>
+                            <code className="block font-mono-tabular text-[11px] font-medium text-[#0F172A] truncate">
+                              GPS_WORKER_SECRET
+                            </code>
+                          </div>
+                          <button
+                            id="btn-copy-env-var"
+                            type="button"
+                            onClick={() => handleCopy('env_var', 'GPS_WORKER_SECRET')}
+                            className="shrink-0 inline-flex items-center gap-1 rounded border border-[#D4CFC4] bg-[#F7F5F0] px-2 py-1 text-[10.5px] font-medium text-[#0F172A] hover:bg-[#EFECE4] transition cursor-pointer"
+                          >
+                            {copiedKey === 'env_var' ? (
+                              <>
+                                <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
+                                <span>已复制</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3 w-3" aria-hidden="true" />
+                                <span>复制</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      <p className="text-[11px] text-[#475569] leading-relaxed">
+                        <strong className="text-[#0F172A]">Secret value</strong>：填入下方「3. 定时调度与 AGY 分析端通信密钥」轮换/生成的{' '}
+                        <code className="font-mono-tabular text-[#0F172A]">WORKER_SECRET</code>（安全由运行环境自动注入，不在 Prompt 中明文暴露）。
+                      </p>
+                    </div>
 
                     {/* Task A: Hourly Intelligence Curation Prompt */}
                     <div className="rounded-lg border border-[#E4E0D8] bg-[#F7F5F0] overflow-hidden">
