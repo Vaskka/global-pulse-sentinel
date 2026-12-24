@@ -1000,4 +1000,213 @@ describe('orchestrator & AGY bridge end-to-end 7x24 lifecycle', () => {
       expect(pendingReclaimed.map((c) => c.id)).toEqual(['clu-err-release-1']);
     });
   });
+
+  describe('Feishu 100% Chinese Gate, >= 9.0 Emergency Fallback & Single-Screen Condensed Digest', () => {
+    it('blocks English algo_fallback at 8.7 from Feishu breaking/digest, allows >= 9.0 emergency fallback, and allows AGY Chinese at 8.6', async () => {
+      const h = await startHarness();
+      activeHarnesses.push(h);
+
+      const now = new Date('2026-12-24T11:00:00+08:00');
+      await h.store.upsertEvents([
+        {
+          id: 'evt-en-87',
+          domain: 'tech_ai',
+          titleZh: 'English Fallback Headline Below Nine Point Zero',
+          summaryZh: 'Raw English snippet that must NOT flood Feishu.',
+          importanceScore: 8.7,
+          curatedBy: 'algo_fallback',
+          isBreaking: true,
+          breakingPushed: false,
+          sources: [{ sourceName: 'TechCrunch', url: 'https://techcrunch.com/en-87' }],
+          createdAt: now.toISOString(),
+          publishedAt: now.toISOString(),
+          dateKey: '2026-12-24',
+        },
+        {
+          id: 'evt-en-92',
+          domain: 'geopolitics',
+          titleZh: 'Emergency Global Crisis Score Above Nine Point Two',
+          summaryZh: 'Critical emergency development exceeding 9.0 threshold.',
+          importanceScore: 9.2,
+          curatedBy: 'algo_fallback',
+          isBreaking: true,
+          breakingPushed: false,
+          sources: [{ sourceName: 'Reuters', url: 'https://reuters.com/en-92' }],
+          createdAt: now.toISOString(),
+          publishedAt: now.toISOString(),
+          dateKey: '2026-12-24',
+        },
+        {
+          id: 'evt-zh-86',
+          domain: 'macro_finance',
+          titleZh: '日本央行宣布意外加息并缩表',
+          summaryZh: '日本央行将基准利率上调 25 个基点，日元汇率和日债收益率急升。',
+          importanceScore: 8.6,
+          curatedBy: 'agy',
+          isBreaking: true,
+          breakingPushed: false,
+          sources: [{ sourceName: 'BOJ', url: 'https://boj.or.jp/zh-86' }],
+          createdAt: now.toISOString(),
+          publishedAt: now.toISOString(),
+          dateKey: '2026-12-24',
+        },
+      ]);
+
+      await h.orchestrator.runTick({ now, trigger: 'cron' });
+
+      const redCards = h.sentCards.filter((c) => c.card?.header?.template === 'red');
+      expect(redCards).toHaveLength(2);
+
+      const allRedJson = JSON.stringify(redCards.map((c) => c.card));
+      // 8.7 English fallback MUST be blocked from Feishu
+      expect(allRedJson).not.toContain('English Fallback Headline Below Nine Point Zero');
+      const blockedEv = await h.store.getEvent('evt-en-87');
+      expect(blockedEv.breakingPushed).toBe(false);
+
+      // 9.2 English emergency fallback MUST trigger compact emergency breaking card
+      expect(allRedJson).toContain('Emergency Global Crisis Score Above Nine');
+      expect(allRedJson).toContain('⚡ 特大突发（≥9.0）');
+      expect((await h.store.getEvent('evt-en-92')).breakingPushed).toBe(true);
+
+      // 8.6 AGY Chinese event MUST push normally
+      expect(allRedJson).toContain('日本央行宣布意外加息并缩表');
+      expect((await h.store.getEvent('evt-zh-86')).breakingPushed).toBe(true);
+    });
+
+    it('caps single-screen digest to AGY Chinese-only events, Top 2 per domain & max 8 total, and shows totalAvailable CTA count', async () => {
+      const h = await startHarness();
+      activeHarnesses.push(h);
+
+      const digestTime = new Date('2026-12-24T20:06:00+08:00');
+      const recentIso = new Date('2026-12-24T15:00:00+08:00').toISOString();
+      const domains = ['tech_ai', 'geopolitics', 'macro_finance', 'science'];
+
+      const seedEvents = [];
+      // 4 domains x 4 AGY Chinese events = 16 AGY Chinese events
+      for (const dom of domains) {
+        for (let i = 1; i <= 4; i += 1) {
+          seedEvents.push({
+            id: `evt-agy-${dom}-${i}`,
+            domain: dom,
+            titleZh: `${dom} 精选事件第${i}条重要动态`,
+            summaryZh: `高度浓缩的一句话中文摘要，说明第 ${i} 条核心影响。`,
+            importanceScore: 8.4 - i * 0.2,
+            curatedBy: 'agy',
+            isBreaking: false,
+            breakingPushed: true,
+            sources: [{ sourceName: 'Reuters', url: `https://reuters.com/${dom}/${i}` }],
+            createdAt: recentIso,
+            publishedAt: recentIso,
+            dateKey: '2026-12-24',
+          });
+        }
+      }
+      // Plus 3 high-score English algo_fallback events that MUST be excluded from Feishu digest
+      for (let j = 1; j <= 3; j += 1) {
+        seedEvents.push({
+          id: `evt-en-fallback-${j}`,
+          domain: 'tech_ai',
+          titleZh: `Untranslated English Fallback Article ${j}`,
+          summaryZh: 'Raw English snippet excluded from Feishu digest.',
+          importanceScore: 9.5,
+          curatedBy: 'algo_fallback',
+          isBreaking: false,
+          breakingPushed: true,
+          sources: [{ sourceName: 'Wired', url: `https://wired.com/en-${j}` }],
+          createdAt: recentIso,
+          publishedAt: recentIso,
+          dateKey: '2026-12-24',
+        });
+      }
+
+      await h.store.upsertEvents(seedEvents);
+
+      await h.orchestrator.runTick({ now: digestTime, trigger: 'cron' });
+
+      const savedDigest = await h.store.getDigestByPeriodKey('2026-12-24-evening');
+      expect(savedDigest).toBeTruthy();
+      expect(savedDigest.totalEvents).toBe(8);
+      expect(savedDigest.stats.totalAvailableEvents).toBe(19);
+
+      for (const dom of domains) {
+        expect(savedDigest.sections[dom]).toHaveLength(2);
+        // Only the Top 2 highest-scoring AGY Chinese events per domain
+        expect(savedDigest.sections[dom].map((e) => e.id)).toEqual([
+          `evt-agy-${dom}-1`,
+          `evt-agy-${dom}-2`,
+        ]);
+      }
+
+      const blueCards = h.sentCards.filter((c) => c.card?.header?.template === 'blue');
+      expect(blueCards).toHaveLength(1);
+      const cardJson = JSON.stringify(blueCards[0].card);
+      expect(cardJson).not.toContain('Untranslated English Fallback Article');
+      expect(cardJson).toContain('查看全部 19 条完整情报 →');
+    });
+
+    it('sends concise Chinese waiting status card when 0 AGY Chinese events exist and defaults manual pushDigestNow promotePending=false', async () => {
+      const h = await startHarness();
+      activeHarnesses.push(h);
+
+      const now = new Date('2026-12-24T16:00:00+08:00');
+      // Seed pending raw English cluster AND an untranslated algo_fallback event (0 AGY Chinese events)
+      await h.store.savePendingClusters([
+        {
+          id: 'clu-raw-en-pending-1',
+          clusterId: 'clu-raw-en-pending-1',
+          status: 'pending',
+          domain: 'tech_ai',
+          algoTitle: 'Raw English Pending Cluster Never Dumped Manually',
+          algoSummary: 'Unprocessed English cluster waiting for AGY.',
+          algoScore: 8.4,
+          fastTrackBreaking: false,
+          sources: [{ sourceName: 'The Verge', url: 'https://theverge.com/pending-1' }],
+          createdAt: now.toISOString(),
+          dateKey: '2026-12-24',
+        },
+      ]);
+      await h.store.upsertEvents([
+        {
+          id: 'evt-only-en-fallback',
+          domain: 'science',
+          titleZh: 'Raw English Science Article In Console Only',
+          summaryZh: 'English fallback item kept in web console.',
+          importanceScore: 8.3,
+          curatedBy: 'algo_fallback',
+          isBreaking: false,
+          breakingPushed: false,
+          sources: [{ sourceName: 'Nature', url: 'https://nature.com/en-only' }],
+          createdAt: now.toISOString(),
+          publishedAt: now.toISOString(),
+          dateKey: '2026-12-24',
+        },
+      ]);
+
+      // Trigger manual digest via HTTP POST /api/admin/push-digest-now with empty body {}
+      const res = await fetch(`${h.baseUrl}/api/admin/push-digest-now`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer any-owner-token',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ now: now.toISOString() }),
+      });
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.ok).toBe(true);
+      expect(body.digest.totalEvents).toBe(0);
+
+      // Pending cluster MUST still be 'pending' (NOT promoted by manual digest default!)
+      const pendingAfter = await h.store.getPendingClusters({ status: 'pending' });
+      expect(pendingAfter.map((c) => c.id)).toEqual(['clu-raw-en-pending-1']);
+
+      // Feishu card MUST be a clean Chinese waiting notice with ZERO raw English titles
+      expect(h.sentCards).toHaveLength(1);
+      const cardJson = JSON.stringify(h.sentCards[0].card);
+      expect(cardJson).not.toContain('Raw English Pending Cluster');
+      expect(cardJson).not.toContain('Raw English Science Article');
+      expect(cardJson).toContain('为避免未翻译英文原稿刷屏');
+      expect(cardJson).toContain('等待 AGY 中文精炼');
+    });
+  });
 });

@@ -146,10 +146,11 @@ function buildCurationPrompt(batch) {
       },
       rules: [
         '每个高价值 pending cluster 必须被归入某个输出事件的 clusterIds 数组（同一事件的多条 cluster 合并为一个事件）；明显低价值或重复噪音 cluster 的 clusterId 可放入 discardedClusterIds 显式丢弃，避免重复消费。',
-        'titleZh 保持简练智库风中文标题（15-40字），summaryZh 用 2-3 句客观中文写清核心事实、关键主体/数字与战略影响。',
+        '100% 纯中文极致浓缩格式（适配飞书窄屏一屏速览）：titleZh 严格控制在 12-22 个汉字（除 OpenAI/Fed/NASA/CERN 等必要专有名词缩写外，禁止夹杂英文句子）。',
+        'summaryZh 严格写成 1 句高度浓缩的中文（<= 45 字），一句讲透核心事实、关键主体/数字与影响，严禁长段或英文原句。',
         'isBreaking 仅在 importanceScore >= 8.5 时设为 true。',
         needsDigestOverview
-          ? 'needsDigestOverview 为 true：请结合本次事件与 recentEvents，用 2-4 句高度凝练的中文撰写 digestOverviewZh（全球核心脉络）。'
+          ? 'needsDigestOverview 为 true：请结合本次事件与 recentEvents，严格输出 3 条分点浓缩脉络作为 digestOverviewZh（每条以 "• " 开头、<= 32 字，换行分隔，一眼看懂全球大势）。'
           : 'needsDigestOverview 为 false：请将 digestOverviewZh 设为 null。',
         '严格遵守 JSON Schema 输出，不要包含 Schema 之外的字段。',
       ],

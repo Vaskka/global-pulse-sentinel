@@ -170,10 +170,10 @@ export default function SetupWizard({
     return `请执行一次全球情报哨兵的语料精炼任务（单次执行完毕即结束）：
 1. 使用 curl 调用 GET ${originUrl}/api/worker/pending-batches（请求头 Authorization: Bearer ${tokenHint}）原子认领本批次待分析聚类（返回含 batchId、shouldRunLlm、clusters、needsDigestOverview、targetDigestSlot、targetPeriodKey、recentEvents）。
 2. 若返回 shouldRunLlm === false，或 clusters 为空且 needsDigestOverview === false，请直接结束本次任务，不要进行任何模型分析，避免消耗订阅额度。
-3. 严格按智库标准，将本批次 clusters 整理为严格 JSON 结果，务必原样回传第1步返回的 batchId、targetDigestSlot、targetPeriodKey，并生成：
-   - events：每条包含 clusterIds、domain（tech_ai / geopolitics / macro_finance / science）、titleZh（精炼专业中文标题）、summaryZh（2-3 句核心事实与影响分析）、importanceScore（1.0-10.0）、tags、isBreaking（>=8.5 且具有重大即时冲击）；合并同一事件的多源聚类
+3. 严格按「100% 纯中文 + 飞书窄屏极致浓缩」标准，将本批次 clusters 整理为严格 JSON 结果，务必原样回传第1步返回的 batchId、targetDigestSlot、targetPeriodKey，并生成：
+   - events：合并同一事件的多源聚类，每条包含 clusterIds、domain（tech_ai / geopolitics / macro_finance / science）、titleZh（严格 12–22 个汉字的极简纯中文标题，除 OpenAI / Fed / NASA 等必要专有名词外，禁止夹杂英文句子）、summaryZh（严格 1 句高度浓缩的中文，<= 45 字，一句话说清核心事实与关键影响，适配飞书窄屏一屏速览，禁止写长段）、importanceScore（1.0-10.0）、tags（最多 3 个简短中文标签）、isBreaking（>=8.5 且具有重大即时冲击）
    - discardedClusterIds：明确低价值或噪音聚类的 ID 列表（未入选 events 的同批次聚类也会自动标记丢弃，不会反复入队）
-   - digestOverviewZh：仅当 needsDigestOverview === true 时，结合 recentEvents 撰写 2-4 句《全球核心脉络》跨领域宏观综述，否则填 null
+   - digestOverviewZh：仅当 needsDigestOverview === true 时，结合 recentEvents 严格输出 3 条分点浓缩脉络（每条以「• 」开头、严格 <= 32 字，换行分隔，一眼看懂全球大势），否则填 null
 4. 使用 curl 将上述 JSON 以 POST 发送至 ${originUrl}/api/worker/submit-results（请求头 Authorization: Bearer ${tokenHint}，Content-Type: application/json），确保严格幂等与整批消费不重复。
 5. 如遇到订阅额度耗尽、限流或执行异常，立即使用 curl POST 至 ${originUrl}/api/worker/report-status（携带相同 Bearer Token），请求体发送 {"status":"quota_exhausted","batchId":"第1步返回的batchId","message":"AGY 订阅额度触顶"}，以便服务端立即释放该批次租约、发送飞书告警并切换至算法兜底模式。`;
   }, [originUrl, revealedTokens]);
@@ -544,6 +544,10 @@ node scripts/agy-headless-worker.mjs --backup`;
                   </a>
                 )}
               </div>
+
+              <p className="text-[11.5px] text-[#475569] leading-relaxed">
+                飞书端默认仅推送 AGY 浓缩纯中文简报（每期精选 6–8 条一屏速览）及 ≥ 9.0 特大突发兜底速报，不刷屏英文原稿；全量多源动态与原始出处均完整保留在本控制台。
+              </p>
 
               {/* Delivery Mode Toggle */}
               <div

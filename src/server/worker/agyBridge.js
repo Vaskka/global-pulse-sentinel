@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import {
   buildBreakingCard,
   buildQuotaAlertCard,
+  hasChineseText,
   isFeishuConfigured,
   sendFeishuCard,
 } from '../push/feishuNotifier.js';
@@ -13,6 +14,7 @@ import {
   isWithinQuietHours,
 } from '../utils/time.js';
 
+export const EMERGENCY_FALLBACK_THRESHOLD = 9.0;
 const VALID_DOMAINS = new Set(Object.keys(DOMAINS));
 
 function parseHHMMToMinutes(hhmm, fallbackMinutes) {
@@ -211,19 +213,27 @@ export function createAgyBridge({
     const activeSettings = settings || (await store.getSettings());
     const nowIso = now.toISOString();
     const breakingThreshold = Number(activeSettings.breakingThreshold ?? 8.5);
+    const emergencyFallbackThreshold = Number(
+      activeSettings.emergencyFallbackThreshold ?? EMERGENCY_FALLBACK_THRESHOLD
+    );
     const quiet = isWithinQuietHours(now, {
       timeZone: activeSettings.timeZone || 'Asia/Shanghai',
       start: activeSettings.quietStart || '23:30',
       end: activeSettings.quietEnd || '07:30',
     });
 
-    const candidates = (events || []).filter(
-      (ev) =>
-        ev &&
-        !ev.breakingPushed &&
-        !ev.deferredToMorning &&
-        (Boolean(ev.isBreaking) || Number(ev.importanceScore ?? ev.algoScore ?? 0) >= breakingThreshold)
-    );
+    const candidates = (events || []).filter((ev) => {
+      if (!ev || ev.breakingPushed || ev.deferredToMorning) return false;
+      const score = Number(ev.importanceScore ?? ev.algoScore ?? 0);
+      const isAgyChinese = ev.curatedBy === 'agy' && hasChineseText(ev.titleZh || '');
+      if (isAgyChinese) {
+        return Boolean(ev.isBreaking) || score >= breakingThreshold;
+      }
+      // Non-AGY / non-Chinese fallback: ONLY >= 9.0 emergency breaking alerts are allowed into Feishu.
+      // 8.5-8.9 English algo_fallback items stay in Web Console without marking breakingPushed=true
+      // so if AGY later curates them into Chinese they remain eligible to push.
+      return score >= emergencyFallbackThreshold;
+    });
 
     let pushedCount = 0;
     let deferredCount = 0;
@@ -409,7 +419,7 @@ export function createAgyBridge({
         breakingThreshold,
         domains: DOMAINS,
         instructions:
-          '若 shouldRunLlm 为 false 请立即结束；否则将 pending clusters 合并去重并精炼为高质量中文智库情报条目（titleZh、summaryZh、importanceScore 1-10、tags、isBreaking），提交时务必回传 batchId（以及 targetDigestSlot / targetPeriodKey）；若 needsDigestOverview 为 true，请同时生成 digestOverviewZh（120-240字全球核心脉络综述）。',
+          '若 shouldRunLlm 为 false 请立即结束；否则将 pending clusters 合并去重并精炼为 100% 纯中文极致浓缩情报条目（titleZh 严格 12-22 个汉字、除必要专有名词缩写外禁止夹杂英文句子；summaryZh 严格 1 句 <= 45 字讲清核心事实与影响；importanceScore 1-10、tags、isBreaking），提交时务必回传 batchId（以及 targetDigestSlot / targetPeriodKey）；若 needsDigestOverview 为 true，请同时生成 digestOverviewZh（严格 3 条分点脉络，每条以 "• " 开头且 <= 32 字）。',
       };
     } finally {
       await store.releaseLock(CLAIM_LOCK_ID, lock.token);

@@ -241,6 +241,15 @@ export function computeFeishuSignature(timestampSec, secret) {
   return crypto.createHmac('sha256', stringToSign).update('').digest('base64');
 }
 
+/**
+ * Check whether text contains at least one Chinese (CJK Unified Ideograph) character.
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function hasChineseText(text) {
+  return /[\u4e00-\u9fff]/.test(String(text || ''));
+}
+
 function escapeMd(text) {
   return String(text || '')
     .replace(/\r\n/g, '\n')
@@ -255,18 +264,33 @@ function truncateChars(text, maxLen) {
   return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
 }
 
-function formatSourceLinksMarkdown(sources = [], maxLinks = 4) {
+function truncateMultiline(text, maxLen) {
+  const clean = String(text || '')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+    .filter(Boolean)
+    .join('\n');
+  if (clean.length <= maxLen) return clean;
+  if (maxLen <= 1) return clean.slice(0, maxLen);
+  return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+function formatCompactInlineLinks(sources = []) {
   if (!Array.isArray(sources) || sources.length === 0) return '';
-  const links = [];
+  const valid = [];
   const seen = new Set();
   for (const s of sources) {
     if (!s || !s.url || seen.has(s.url)) continue;
     seen.add(s.url);
-    const label = escapeMd(s.sourceName || s.sourceId || '原文');
-    links.push(`[${label}](${s.url})`);
-    if (links.length >= maxLinks) break;
+    valid.push(s);
   }
-  return links.join(' · ');
+  if (valid.length === 0) return '';
+  if (valid.length === 1) {
+    return `[原文](${valid[0].url})`;
+  }
+  const secondLabel = valid.length > 2 ? `+${valid.length - 1}源` : '来源2';
+  return `[原文](${valid[0].url}) [${secondLabel}](${valid[1].url})`;
 }
 
 function makeCardEnvelope(template, titleText, elements) {
@@ -309,7 +333,7 @@ function truncateElementToFit(element, template, titleText, maxBytes) {
 }
 
 /**
- * Build a red interactive breaking-news alert card for high-impact events.
+ * Build a compact, half-screen red interactive breaking-news alert card for high-impact events.
  * @param {object} event
  * @param {{ consoleUrl?: string }} [options]
  * @returns {object}
@@ -324,6 +348,7 @@ export function buildBreakingCard(event = {}, { consoleUrl = '' } = {}) {
 
   const scoreNum = Number(event.importanceScore ?? event.algoScore ?? 8.5);
   const scoreLabel = Number.isFinite(scoreNum) ? scoreNum.toFixed(1) : '8.5';
+  const isFallback = event.curatedBy === 'algo_fallback';
   const titleText = event.titleZh || event.algoTitle || event.leadTitle || '全球重磅突发事件';
   const summaryText =
     event.summaryZh || event.algoSummary || event.leadSnippet || '详情请查看原始信源报道。';
@@ -333,62 +358,52 @@ export function buildBreakingCard(event = {}, { consoleUrl = '' } = {}) {
       ? [{ sourceName: event.sourceName || '原始信源', url: event.leadUrl }]
       : [];
 
-  const tagsLine =
-    Array.isArray(event.tags) && event.tags.length > 0
-      ? `\n🏷️ ${event.tags.slice(0, 5).map((t) => `#${t}`).join('  ')}`
-      : '';
+  const shortTags = Array.isArray(event.tags)
+    ? event.tags
+        .map((t) => truncateChars(String(t || '').replace(/^#/, ''), 12))
+        .filter(Boolean)
+        .slice(0, 3)
+    : [];
+  const tagsSuffix = shortTags.length > 0 ? ` ｜ ${shortTags.map((t) => `#${t}`).join(' ')}` : '';
+
+  const compactTitle = truncateChars(escapeMd(titleText), 44);
+  const compactSummary = truncateChars(summaryText, isFallback ? 120 : 90);
+  const metaLine = `${domainMeta.emoji} ${domainMeta.label} ｜ 评分 **${scoreLabel}**/10${tagsSuffix}`;
 
   const elements = [
     {
       tag: 'markdown',
-      content: `**${escapeMd(titleText)}**\n\n**领域**：${domainMeta.emoji} ${domainMeta.label}　|　**重要性评分**：**${scoreLabel} / 10**${tagsLine}`,
-    },
-    {
-      tag: 'markdown',
-      content: summaryText,
+      content: `**${compactTitle}**\n${metaLine}\n\n${compactSummary}`,
     },
   ];
 
-  if (event.curatedBy === 'algo_fallback') {
+  if (isFallback) {
     elements.push({
       tag: 'note',
       elements: [
         {
           tag: 'plain_text',
-          content:
-            '⚡ 当前由本地纯算法双语引擎兜底直推（AGY 深度研判端暂未响应或额度触顶，恢复后将自动补齐深度脉络）。',
+          content: '⚡ 特大突发（≥9.0）暂由算法抢先速报，待 AGY 精炼后将同步中文详情至控制台。',
         },
       ],
     });
   }
 
-  const mdLinks = formatSourceLinksMarkdown(sources, 5);
-  if (mdLinks) {
-    elements.push({ tag: 'hr' });
-    elements.push({
-      tag: 'markdown',
-      content: `📰 **多信源原文 (${sources.length})**：${mdLinks}`,
-    });
-  }
-
   const actions = [];
-  for (const src of sources.slice(0, 3)) {
-    if (!src?.url) continue;
+  const primarySource = sources.find((s) => s && s.url);
+  if (primarySource?.url) {
     actions.push({
       tag: 'button',
-      text: {
-        tag: 'plain_text',
-        content: truncateChars(`查看 ${src.sourceName || '信源'}`, 24),
-      },
-      type: actions.length === 0 ? 'primary' : 'default',
-      url: src.url,
+      text: { tag: 'plain_text', content: '查看原文' },
+      type: 'primary',
+      url: primarySource.url,
     });
   }
   if (consoleUrl) {
     actions.push({
       tag: 'button',
-      text: { tag: 'plain_text', content: '打开情报控制台' },
-      type: 'default',
+      text: { tag: 'plain_text', content: '打开控制台' },
+      type: actions.length === 0 ? 'primary' : 'default',
       url: consoleUrl,
     });
   }
@@ -402,14 +417,14 @@ export function buildBreakingCard(event = {}, { consoleUrl = '' } = {}) {
     elements: [
       {
         tag: 'plain_text',
-        content: `全球情报哨兵 · 突发快讯 · ${tsParts.dateKey} ${tsParts.hhmm} (UTC+8) · ${sources.length || 1} 家信源佐证`,
+        content: `全球情报哨兵 · ${tsParts.hhmm} (UTC+8) · ${sources.length || 1} 源佐证`,
       },
     ],
   });
 
   return makeCardEnvelope(
     'red',
-    `🚨 全球重磅突发 · ${domainMeta.emoji} ${domainMeta.label} (${scoreLabel})`,
+    `🚨 重磅突发 · ${domainMeta.emoji} ${domainMeta.label} (${scoreLabel})`,
     elements
   );
 }
@@ -443,7 +458,7 @@ function resolveDigestSections(digest) {
 }
 
 /**
- * Build think-tank style morning/evening digest interactive cards,
+ * Build ultra-condensed single-screen morning/evening digest interactive cards,
  * automatically splitting across multiple cards `(1/N)` if JSON exceeds `maxBytes`.
  *
  * @param {object} digest
@@ -463,42 +478,67 @@ export function buildDigestCards(
   const baseHeaderTitle = `${slotTitle} · ${dateLabel}`;
 
   const sections = resolveDigestSections(digest);
-  const atomicElements = [];
+  const stats = digest.stats || {};
+  const health = digest.health || {};
+  const totalIngested = stats.totalIngested ?? stats.rawItemCount ?? digest.totalIngested ?? 0;
 
-  // 1. Executive Overview ("全球核心脉络")
-  const overview =
-    digest.overviewZh ||
-    '本期简报汇总全球科技与 AI、地缘政治、宏观金融及基础科学四大领域高价值动态。';
-  atomicElements.push({
-    tag: 'markdown',
-    content: `**🧭 全球核心脉络**\n${overview}`,
-  });
-
-  // 2. Overnight Breaking Review (when present, typically on morning digest)
   const overnight = Array.isArray(digest.overnightBreaking)
     ? digest.overnightBreaking
     : [];
+  const totalEvents = DOMAIN_ORDER.reduce(
+    (sum, domainId) => sum + (sections[domainId]?.length || 0),
+    0
+  );
+  const totalAvailable =
+    Number(stats.totalAvailableEvents ?? stats.totalEvents ?? totalEvents ?? 0) || 0;
+
+  const atomicElements = [];
+
+  // 1. Top concise executive overview ("核心脉络")
+  const hasAnyRenderedItems = totalEvents > 0 || overnight.length > 0;
+  const overview = hasAnyRenderedItems
+    ? truncateMultiline(
+        digest.overviewZh || '本期精选全球科技与 AI、地缘政治、宏观金融及基础科学核心动态。',
+        180
+      )
+    : truncateMultiline(
+        digest.overviewZh ||
+          `本期监测窗口共采集 ${totalIngested} 条全球原始动态，暂未生成中文精炼条目。为避免未翻译英文原稿刷屏，飞书端仅展示中文精选简报，点击下方按钮可在控制台查看完整动态。`,
+        220
+      );
+
+  atomicElements.push({
+    tag: 'markdown',
+    content: `**🧭 核心脉络**\n${overview}`,
+  });
+
+  // 2. Compact Overnight Breaking Review (up to 3 items)
   if (overnight.length > 0) {
     atomicElements.push({ tag: 'hr' });
     atomicElements.push({
       tag: 'markdown',
-      content: `**🌙 夜间重磅回顾（静默时段延后汇总 · ${overnight.length} 条）**`,
+      content: `**🌙 夜间重磅回顾（${overnight.length} 条）**`,
       _keepWithNext: true,
     });
-    for (const evt of overnight) {
-      const dom = DOMAINS[evt.domain] || { emoji: '🚨', label: '重磅' };
+    for (const evt of overnight.slice(0, 3)) {
       const score = Number(evt.importanceScore ?? evt.algoScore ?? 8.5).toFixed(1);
-      const title = escapeMd(evt.titleZh || evt.algoTitle || evt.leadTitle || '');
-      const summary = evt.summaryZh || evt.algoSummary || evt.leadSnippet || '';
-      const links = formatSourceLinksMarkdown(evt.sources, 3);
+      const title = truncateChars(
+        escapeMd(evt.titleZh || evt.algoTitle || evt.leadTitle || ''),
+        30
+      );
+      const summary = truncateChars(
+        evt.summaryZh || evt.algoSummary || evt.leadSnippet || '',
+        52
+      );
+      const inlineLinks = formatCompactInlineLinks(evt.sources);
       atomicElements.push({
         tag: 'markdown',
-        content: `• ${dom.emoji} **[${score}] ${title}**\n${summary}${links ? `\n📎 ${links}` : ''}`,
+        content: `• **[${score}]** ${title}\n${summary}${inlineLinks ? `　${inlineLinks}` : ''}`,
       });
     }
   }
 
-  // 3. Four Domain Sections (all provided events rendered without silent loss)
+  // 3. Four Domain Sections (ultra-compact 2-line items with inline links, zero silent drops)
   for (const domainId of DOMAIN_ORDER) {
     const domMeta = DOMAINS[domainId];
     const items = sections[domainId] || [];
@@ -511,49 +551,52 @@ export function buildDigestCards(
       _keepWithNext: true,
     });
 
-    for (let i = 0; i < items.length; i += 1) {
-      const evt = items[i];
+    for (const evt of items) {
       const score = Number(evt.importanceScore ?? evt.algoScore ?? 7.0).toFixed(1);
-      const title = escapeMd(evt.titleZh || evt.algoTitle || evt.leadTitle || '');
-      const summary = evt.summaryZh || evt.algoSummary || evt.leadSnippet || '';
-      const links = formatSourceLinksMarkdown(evt.sources, 3);
-      const modeTag = evt.curatedBy === 'algo_fallback' ? ' · 算法兜底' : '';
+      const title = truncateChars(
+        escapeMd(evt.titleZh || evt.algoTitle || evt.leadTitle || ''),
+        30
+      );
+      const summary = truncateChars(
+        evt.summaryZh || evt.algoSummary || evt.leadSnippet || '',
+        56
+      );
+      const compactLinks = formatCompactInlineLinks(evt.sources);
 
       atomicElements.push({
         tag: 'markdown',
-        content: `${i + 1}. **[${score}${modeTag}] ${title}**\n${summary}${links ? `\n🔗 ${links}` : ''}`,
+        content: `• **[${score}]** ${title}\n${summary}${compactLinks ? `　${compactLinks}` : ''}`,
       });
     }
   }
 
-  // 4. Footer Health Note & Optional Console Button
-  const stats = digest.stats || {};
-  const health = digest.health || {};
-  const totalIngested = stats.totalIngested ?? stats.rawItemCount ?? digest.totalIngested ?? 0;
+  // 4. Compact Footer Health Note & Single Primary Console Button
   const curatedMode =
-    health.agyStatus && health.agyStatus !== 'healthy'
-      ? '纯算法双语兜底模式'
-      : digest.curatedBy === 'algo_fallback'
-        ? '纯算法双语兜底模式'
-        : 'AGY 深度研判模式';
+    !hasAnyRenderedItems
+      ? '等待 AGY 中文精炼'
+      : health.agyStatus && health.agyStatus !== 'healthy'
+        ? '算法兜底'
+        : digest.curatedBy === 'algo_fallback'
+          ? '算法兜底'
+          : 'AGY 中文精选';
 
   const footerParts = [
-    `📊 本期采集 ${totalIngested} 条原始情报`,
-    `模式：${curatedMode}`,
+    totalEvents > 0
+      ? `📊 采集 ${totalIngested} 条 · 精选 ${totalEvents} 条`
+      : `📊 采集 ${totalIngested} 条`,
+    curatedMode,
   ];
 
   const degradedCount = Number(health.degradedSourcesCount || 0);
   const backedOffCount = Number(health.backedOffSourcesCount || 0);
   if (degradedCount > 0 || backedOffCount > 0) {
-    footerParts.push(
-      `⚠️ 信源告警：${backedOffCount} 个熔断退避 / ${degradedCount} 个异常`
-    );
+    footerParts.push(`⚠️ 信源 ${backedOffCount} 熔断/${degradedCount} 异常`);
   }
 
   const backupLagDays = Number(health.coldBackupLagDays || 0);
   if (backupLagDays > 7 || health.coldBackupWarning) {
     footerParts.push(
-      `💾 冷备提醒：${health.coldBackupWarning || `已有 ${backupLagDays} 天未归档至 Google Drive`}`
+      `💾 冷备提醒：${health.coldBackupWarning || `${backupLagDays} 天未归档`}`
     );
   }
 
@@ -569,12 +612,16 @@ export function buildDigestCards(
   });
 
   if (consoleUrl) {
+    const buttonLabel =
+      totalAvailable > 0
+        ? `查看全部 ${totalAvailable} 条完整情报 →`
+        : '打开情报控制台';
     atomicElements.push({
       tag: 'action',
       actions: [
         {
           tag: 'button',
-          text: { tag: 'plain_text', content: '打开全球情报哨兵控制台' },
+          text: { tag: 'plain_text', content: buttonLabel },
           type: 'primary',
           url: consoleUrl,
         },
@@ -662,7 +709,7 @@ export function buildDigestCards(
     chunks.push([
       {
         tag: 'markdown',
-        content: `🧭 **全球核心脉络**\n${truncateChars(overview, 300)}`,
+        content: `**🧭 核心脉络**\n${truncateMultiline(overview, 180)}`,
       },
     ]);
   }

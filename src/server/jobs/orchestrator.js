@@ -7,6 +7,7 @@ import {
 import {
   buildDigestCards,
   buildQuotaAlertCard,
+  hasChineseText,
   isFeishuConfigured,
   sendFeishuCard,
 } from '../push/feishuNotifier.js';
@@ -18,7 +19,10 @@ import {
   isWithinQuietHours,
   parseHHMM,
 } from '../utils/time.js';
-import { createAgyBridge } from '../worker/agyBridge.js';
+import {
+  EMERGENCY_FALLBACK_THRESHOLD,
+  createAgyBridge,
+} from '../worker/agyBridge.js';
 
 const DOMAIN_ORDER = ['tech_ai', 'geopolitics', 'macro_finance', 'science'];
 const LOCK_ID = 'scheduler_lock';
@@ -31,6 +35,10 @@ function toMs(value) {
   if (value instanceof Date) return value.getTime();
   const parsed = Date.parse(value);
   return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+function isAgyChineseEvent(ev) {
+  return Boolean(ev && ev.curatedBy === 'agy' && hasChineseText(ev.titleZh || ''));
 }
 
 function mergeEventSources(existingSources = [], addedSources = []) {
@@ -46,33 +54,33 @@ function mergeEventSources(existingSources = [], addedSources = []) {
 
 function buildAlgoExecutiveOverview({ slot, grouped, overnightBreaking = [], totalEvents = 0 }) {
   const slotLabel = slot === 'morning' ? '早报' : '晚报';
-  const highlights = [];
+  const bullets = [];
+
+  if (overnightBreaking.length > 0) {
+    bullets.push(`• 夜间静默时段收录 ${overnightBreaking.length} 条重磅突发，已置顶汇总`);
+  }
 
   for (const domainId of DOMAIN_ORDER) {
+    if (bullets.length >= 3) break;
     const items = grouped[domainId] || [];
     if (items.length === 0) continue;
     const top = items[0];
     const meta = DOMAINS[domainId];
-    const title = top.titleZh || top.algoTitle || '';
-    if (title) {
-      highlights.push(`${meta.label}聚焦「${title}」`);
+    const rawTitle = String(top.titleZh || '').trim();
+    if (rawTitle) {
+      const shortTitle = rawTitle.length > 22 ? `${rawTitle.slice(0, 21)}…` : rawTitle;
+      bullets.push(`• ${meta.label}：${shortTitle}`);
     }
   }
 
-  const parts = [];
-  if (overnightBreaking.length > 0) {
-    parts.push(`夜间静默时段累计记录 ${overnightBreaking.length} 条重磅突发事件，已在顶部优先汇总。`);
-  }
-  if (highlights.length > 0) {
-    parts.push(`本期全球情报${slotLabel}共收录 ${totalEvents} 条高价值动态：${highlights.join('；')}。`);
-  } else {
-    parts.push(`本期全球情报${slotLabel}监测窗口内整体态势平稳，暂未出现跨领域重大突发冲击。`);
+  if (bullets.length === 0) {
+    return `• 本期${slotLabel}监测窗口态势平稳，共精选 ${totalEvents} 条中文动态`;
   }
 
-  return parts.join('');
+  return bullets.slice(0, 3).join('\n');
 }
 
-function assembleDomainSections(events) {
+export function assembleDomainSections(events, { maxPerDomain = 2, maxTotal = 8 } = {}) {
   const grouped = {
     tech_ai: [],
     geopolitics: [],
@@ -87,34 +95,45 @@ function assembleDomainSections(events) {
     science: [],
   };
 
+  // Strict Chinese-only gate: NEVER put un-translated English algo_fallback items in Feishu digests
   for (const ev of events || []) {
-    const dom = byDomain[ev?.domain] ? ev.domain : 'tech_ai';
+    if (!isAgyChineseEvent(ev)) continue;
+    const dom = byDomain[ev.domain] ? ev.domain : 'tech_ai';
     byDomain[dom].push(ev);
   }
 
-  for (const domainId of DOMAIN_ORDER) {
-    const sorted = byDomain[domainId].sort((a, b) => {
-      const scoreDiff =
-        Number(b.importanceScore ?? b.algoScore ?? 0) -
-        Number(a.importanceScore ?? a.algoScore ?? 0);
-      if (scoreDiff !== 0) return scoreDiff;
-      return toMs(b.createdAt) - toMs(a.createdAt);
-    });
+  const sortByImpact = (a, b) => {
+    const scoreDiff =
+      Number(b.importanceScore ?? b.algoScore ?? 0) -
+      Number(a.importanceScore ?? a.algoScore ?? 0);
+    if (scoreDiff !== 0) return scoreDiff;
+    return toMs(b.createdAt) - toMs(a.createdAt);
+  };
 
-    const highSignal = sorted.filter((e) => Number(e.importanceScore ?? e.algoScore ?? 0) >= 6.5);
-    if (highSignal.length >= 3) {
-      grouped[domainId] = highSignal.slice(0, 5);
-    } else {
-      const picked = [...highSignal];
-      const pickedIds = new Set(picked.map((e) => e.id));
-      for (const candidate of sorted) {
-        if (picked.length >= 3) break;
-        if (pickedIds.has(candidate.id)) continue;
-        picked.push(candidate);
-        pickedIds.add(candidate.id);
-      }
-      grouped[domainId] = picked.slice(0, 5);
-    }
+  const perDomainLimit = Math.max(1, Number(maxPerDomain) || 2);
+  const totalLimit = Math.max(1, Number(maxTotal) || 8);
+
+  const candidates = [];
+  for (const domainId of DOMAIN_ORDER) {
+    byDomain[domainId].sort(sortByImpact);
+    const domainTop = byDomain[domainId].slice(0, perDomainLimit);
+    domainTop.forEach((ev, rank) => {
+      candidates.push({ domainId, rank, ev });
+    });
+  }
+
+  // Round-robin rank 0 first for balanced multi-domain coverage, then highest score up to maxTotal
+  candidates.sort((a, b) => {
+    if (a.rank !== b.rank) return a.rank - b.rank;
+    return sortByImpact(a.ev, b.ev);
+  });
+
+  let pickedTotal = 0;
+  for (const { domainId, ev } of candidates) {
+    if (pickedTotal >= totalLimit) break;
+    if (grouped[domainId].length >= perDomainLimit) continue;
+    grouped[domainId].push(ev);
+    pickedTotal += 1;
   }
 
   return grouped;
@@ -180,17 +199,39 @@ export function createOrchestrator({
     const nowMs = nowDate.getTime();
     const nowIso = nowDate.toISOString();
     const sinceIso = new Date(nowMs - 14 * 60 * 60 * 1000).toISOString();
+    const emergencyFallbackThreshold = Number(
+      settings?.emergencyFallbackThreshold ?? EMERGENCY_FALLBACK_THRESHOLD
+    );
 
-    const [recentEvents, overnightBreakingRaw, rawBatchesToday, pendingBackupDates] =
+    const [recentEvents, overnightBreakingRaw, rawBatchesToday, pendingBackupDates, activePending] =
       await Promise.all([
         store.listEvents({ since: sinceIso, limit: 300, sort: 'score' }),
         slot === 'morning' ? store.getOvernightDeferredEvents() : Promise.resolve([]),
         store.getRawBatchesByDate(dateKey),
         store.getPendingBackupDates(dateKey),
+        store.getPendingClusters({ status: ['pending', 'leased'], limit: 200 }),
       ]);
 
-    const overnightBreaking = slot === 'morning' ? overnightBreakingRaw : [];
-    const grouped = assembleDomainSections(recentEvents);
+    const pendingCount = activePending.length;
+
+    // Morning overnight breaking: AGY Chinese events + >= 9.0 emergency fallback events (Top 3 for narrow screen)
+    const eligibleOvernight =
+      slot === 'morning'
+        ? overnightBreakingRaw
+            .filter(
+              (ev) =>
+                isAgyChineseEvent(ev) ||
+                Number(ev.importanceScore ?? ev.algoScore ?? 0) >= emergencyFallbackThreshold
+            )
+            .sort(
+              (a, b) =>
+                Number(b.importanceScore ?? b.algoScore ?? 0) -
+                Number(a.importanceScore ?? a.algoScore ?? 0)
+            )
+        : [];
+    const overnightBreaking = eligibleOvernight.slice(0, 3);
+
+    const grouped = assembleDomainSections(recentEvents, { maxPerDomain: 2, maxTotal: 8 });
     const includedEvents = DOMAIN_ORDER.flatMap((d) => grouped[d]);
     const totalEvents = includedEvents.length;
 
@@ -204,6 +245,7 @@ export function createOrchestrator({
     let usedAgyOverview = false;
     const pendingOverview = agyHealth?.pendingOverview;
     if (
+      totalEvents > 0 &&
       pendingOverview &&
       typeof pendingOverview.overviewZh === 'string' &&
       pendingOverview.overviewZh.trim()
@@ -219,19 +261,25 @@ export function createOrchestrator({
     }
 
     if (!overviewZh) {
-      overviewZh = buildAlgoExecutiveOverview({
-        slot,
-        grouped,
-        overnightBreaking,
-        totalEvents,
-      });
+      if (totalEvents === 0 && overnightBreaking.length === 0) {
+        overviewZh = `本期监测窗口共采集 ${totalIngested} 条全球原始动态（网页端共收录 ${recentEvents.length} 条，待 AGY 精炼队列 ${pendingCount} 组）。为避免未翻译英文原稿刷屏，飞书端仅展示中文精炼简报，点击下方按钮可直接在控制台查看完整动态。`;
+      } else {
+        overviewZh = buildAlgoExecutiveOverview({
+          slot,
+          grouped,
+          overnightBreaking,
+          totalEvents,
+        });
+      }
     }
 
     const agyCount = includedEvents.filter((e) => e.curatedBy === 'agy').length;
     const fallbackCount = includedEvents.filter((e) => e.curatedBy !== 'agy').length;
     const isDegradedAgy = agyHealth?.status && agyHealth.status !== 'healthy';
     const effectiveCuratedBy =
-      isDegradedAgy || (fallbackCount > 0 && agyCount === 0) ? 'algo_fallback' : 'agy';
+      isDegradedAgy || (totalEvents === 0 && recentEvents.length > 0) || (fallbackCount > 0 && agyCount === 0)
+        ? 'algo_fallback'
+        : 'agy';
     const curatedMode =
       agyCount > 0 && fallbackCount > 0
         ? 'hybrid'
@@ -254,7 +302,7 @@ export function createOrchestrator({
     const coldBackupLagDays = computeOldestLagDays(pendingBackupDates, dateKey);
     const healthInfo = {
       agyStatus: agyHealth?.status || 'healthy',
-      agyFallbackActive: Boolean(isDegradedAgy || fallbackCount > 0),
+      agyFallbackActive: Boolean(isDegradedAgy || fallbackCount > 0 || (totalEvents === 0 && pendingCount > 0)),
       degradedSourcesCount,
       backedOffSourcesCount,
       coldBackupLagDays,
@@ -274,6 +322,7 @@ export function createOrchestrator({
       domains: grouped,
       sections: grouped,
       totalEvents,
+      totalAvailableEvents: recentEvents.length,
       totalIngested,
       curatedBy: effectiveCuratedBy,
       curatedMode,
@@ -285,6 +334,8 @@ export function createOrchestrator({
         totalIngested,
         rawItemCount: totalIngested,
         totalEvents,
+        totalAvailableEvents: recentEvents.length,
+        pendingClustersCount: pendingCount,
         overnightBreakingCount: overnightBreaking.length,
         agyEventsCount: agyCount,
         fallbackEventsCount: fallbackCount,
@@ -327,9 +378,9 @@ export function createOrchestrator({
 
     const savedDigest = await store.saveDigest(digestToSave);
 
-    // Mark overnight deferred breaking events as consumed after morning digest assembly
-    if (slot === 'morning' && overnightBreaking.length > 0) {
-      for (const ev of overnightBreaking) {
+    // Mark consumed overnight deferred breaking events after morning digest assembly
+    if (slot === 'morning' && eligibleOvernight.length > 0) {
+      for (const ev of eligibleOvernight) {
         await store.updateEvent(ev.id, {
           deferredToMorning: false,
           breakingPushed: true,
@@ -347,7 +398,7 @@ export function createOrchestrator({
       digest: savedDigest,
       cardsCount: cards.length,
       feishuPushed: savedDigest.feishuPushed,
-      overnightConsumed: overnightBreaking.length,
+      overnightConsumed: eligibleOvernight.length,
       errors: sendErrors,
     };
   }
@@ -355,7 +406,7 @@ export function createOrchestrator({
   async function pushDigestNow({
     now = new Date(),
     slot,
-    promotePending = true,
+    promotePending = false,
     trigger = 'manual_digest',
   } = {}) {
     const nowDate = now instanceof Date ? now : new Date(now);
@@ -392,10 +443,11 @@ export function createOrchestrator({
     await store.addRunLog({
       type: trigger,
       status: result.errors.length > 0 ? 'warning' : 'ok',
-      message: `已生成${resolvedSlot === 'morning' ? '早报' : '晚报'}（${periodKey}），收录 ${result.digest.totalEvents} 条情报，推送卡片 ${result.cardsCount} 张`,
+      message: `已生成${resolvedSlot === 'morning' ? '早报' : '晚报'}（${periodKey}），精选中文 ${result.digest.totalEvents} 条（窗口总计 ${result.digest.totalAvailableEvents ?? result.digest.totalEvents} 条），推送卡片 ${result.cardsCount} 张`,
       details: {
         periodKey,
         totalEvents: result.digest.totalEvents,
+        totalAvailableEvents: result.digest.totalAvailableEvents ?? result.digest.totalEvents,
         cardsCount: result.cardsCount,
         feishuPushed: result.feishuPushed,
         errors: result.errors,

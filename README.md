@@ -6,8 +6,8 @@
 
 - **56+ 高信噪比权威信源**：覆盖「科技与 AI 前沿」「全球突发与地缘」「宏观经济与金融」「学术与基础科学突破」四大领域，支持 ETag/304 增量拉取与失败指数退避熔断。
 - **本地预过滤与 90% 压缩聚类**：黑名单噪音与高价值信号打分全部在服务端完成；**100% 原始唯一条目（含被过滤噪音）无损入库待冷存**，同时将通过过滤的多源报道聚类压缩后交由 AGY 精炼。
-- **双通道 AGY 订阅分析 + 零中断兜底**：支持 Antigravity Web `/automation` 与本地/云端 `agy` CLI 无头模式；若 AGY 订阅额度触顶或心跳超时，自动发送飞书橙色告警并无缝切换为纯算法双语兜底，恢复后发送绿色恢复卡片。
-- **飞书官方应用 SDK 推送与夜间静默**：默认采用飞书开放平台官方 Node.js SDK（`@larksuiteoapi/node-sdk`，自动缓存与刷新 `tenant_access_token`），支持一键拉取机器人所在群聊列表或通过 `email` / `open_id` 直接机器人私聊推送，并保留旧版 Webhook v2 HMAC-SHA256 兼容模式；内置 24KB 超长简报自动分卡、UTC+8 `23:30–07:30` 静默免打扰与早报「🌙 夜间重磅回顾」。
+- **双通道 AGY 订阅分析 + 纯中文门禁与特大突发兜底**：支持 Antigravity Web `/automation` 与本地/云端 `agy` CLI 无头模式；若 AGY 订阅额度触顶或心跳超时，自动发送飞书橙色告警并无缝切换至控制台算法兜底，恢复后发送绿色恢复卡片。为杜绝未翻译英文原稿刷屏，**飞书端默认仅推送 AGY 精炼后的纯中文情报，仅当评分 `>= 9.0` 的特大突发事件才允许算法抢先兜底速报**。
+- **飞书官方应用 SDK 一屏极简推送与夜间静默**：默认采用飞书开放平台官方 Node.js SDK（`@larksuiteoapi/node-sdk`，自动缓存与刷新 `tenant_access_token`），支持一键拉取机器人所在群聊列表或通过 `email` / `open_id` 直接机器人私聊推送，并保留旧版 Webhook v2 HMAC-SHA256 兼容模式；早晚报采用**一屏极简精选版（每领域 Top 1–2，全网 6–8 条高浓缩纯中文精选 + 底部直达完整控制台）**，内置 24KB 超长分卡、UTC+8 `23:30–07:30` 静默免打扰与早报「🌙 夜间重磅回顾」。
 - **100% 无损冷存门禁**：所有过期原始批次与低分事件在**收到 Google Drive 冷存确认与 SHA-256 校验前绝不清理**；高分（`>= 7.0`）、突发及已收藏情报永久保留。
 
 ---
@@ -61,7 +61,7 @@
 请执行一次全球情报哨兵的语料精炼任务（单次执行完毕即结束）：
 1. 使用 curl 调用 GET <SERVICE_URL>/api/worker/pending-batches，请求头携带 Authorization: Bearer <替换为你的WORKER_SECRET>。
 2. 若响应中 shouldRunLlm === false（或 clusters 为空且 needsDigestOverview 为 false），请立即结束本次任务，不要做任何额外分析，实现零额度消耗。
-3. 若 shouldRunLlm === true，请记录第 1 步返回的 batchId、targetDigestSlot 与 targetPeriodKey，以顶级智库中文情报编辑的标准对 clusters 进行跨源合并去重与中文精炼，构造如下 JSON：
+3. 若 shouldRunLlm === true，请记录第 1 步返回的 batchId、targetDigestSlot 与 targetPeriodKey，以顶级智库中文情报编辑的标准对 clusters 进行跨源合并去重与 100% 纯中文极致浓缩（适配飞书窄屏一屏速览），构造如下 JSON：
    {
      "batchId": "第1步返回的batchId",
      "targetDigestSlot": "第1步返回的targetDigestSlot，无则为null",
@@ -70,17 +70,19 @@
        {
          "clusterIds": ["对应的clusterId数组"],
          "domain": "tech_ai | geopolitics | macro_finance | science",
-         "titleZh": "精炼中文标题",
-         "summaryZh": "2-3 句客观中文事实与影响摘要",
+         "titleZh": "严格12-22个汉字的极简纯中文标题（除必要专有名词缩写外禁止英文句子）",
+         "summaryZh": "严格1句高度浓缩中文（<=45字），一句讲透核心事实与影响",
          "importanceScore": 1.0-10.0,
          "tags": ["标签1", "标签2"],
          "isBreaking": true/false
        }
      ],
      "discardedClusterIds": ["可选：明显低价值或噪音的clusterId数组"],
-     "digestOverviewZh": "当 needsDigestOverview=true 时撰写 2-4 句全球核心脉络，否则为 null"
+     "digestOverviewZh": "当 needsDigestOverview=true 时严格输出3条分点脉络（每条以 '• ' 开头、<=32字，换行分隔），否则为 null"
    }
-   规则：仅当 importanceScore >= 8.5 且属于全球重磅突发时 isBreaking 为 true；必须原样回传第 1 步返回的 batchId、targetDigestSlot 与 targetPeriodKey，确保幂等提交与全批次消费不重复回流。
+   规则：
+   - 严格纯中文极致浓缩：titleZh 限 12-22 个汉字（除 OpenAI/Fed/NASA 等必要专有名词缩写外禁止夹杂英文句子）；summaryZh 严格 1 句 <= 45 字（不写长段）；digestOverviewZh 严格 3 条以 '• ' 开头的短脉络（每条 <= 32 字）。
+   - 仅当 importanceScore >= 8.5 且属于全球重磅突发时 isBreaking 为 true；必须原样回传第 1 步返回的 batchId、targetDigestSlot 与 targetPeriodKey，确保幂等提交与全批次消费不重复回流。
 4. 使用 curl 将上述完整 JSON POST 至 <SERVICE_URL>/api/worker/submit-results（请求头携带 Authorization: Bearer <替换为你的WORKER_SECRET> 与 Content-Type: application/json）。
 5. 若执行过程中遇到订阅额度耗尽、限流或异常错误，请立即 POST <SERVICE_URL>/api/worker/report-status，Body 为 {"status":"quota_exhausted","message":"本次遇到的具体错误原因","batchId":"第1步返回的batchId"}，以便服务端立即释放批次租约、推送飞书告警并无缝切换算法兜底。
 ```

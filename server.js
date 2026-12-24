@@ -1311,7 +1311,7 @@ export function createApp({
       const result = await effectiveOrchestrator.pushDigestNow({
         now: req.body?.now ? new Date(req.body.now) : new Date(),
         slot: req.body?.slot,
-        promotePending: req.body?.promotePending !== false,
+        promotePending: req.body?.promotePending === true,
         trigger: 'manual_digest',
       });
       res.json({ ok: true, ...result });
