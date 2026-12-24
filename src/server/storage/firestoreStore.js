@@ -167,6 +167,58 @@ function createInitialSettings(overrides = {}) {
   };
 }
 
+const VALID_FEISHU_RECEIVE_ID_TYPES = new Set([
+  'chat_id',
+  'open_id',
+  'user_id',
+  'union_id',
+  'email',
+]);
+
+function normalizeSecretsRecord(raw = {}) {
+  const feishuAppId = String(raw.feishuAppId ?? '').trim();
+  const feishuAppSecret = String(raw.feishuAppSecret ?? '').trim();
+  const feishuReceiveId = String(raw.feishuReceiveId ?? '').trim();
+  const feishuReceiveIdType = VALID_FEISHU_RECEIVE_ID_TYPES.has(raw.feishuReceiveIdType)
+    ? raw.feishuReceiveIdType
+    : 'chat_id';
+  const feishuDomain = raw.feishuDomain === 'lark' ? 'lark' : 'feishu';
+  const feishuWebhookUrl = String(raw.feishuWebhookUrl ?? '').trim();
+  const feishuSigningSecret = String(raw.feishuSigningSecret ?? raw.feishuSecret ?? '').trim();
+  const explicitMode =
+    raw.feishuMode === 'sdk' || raw.feishuMode === 'webhook' ? raw.feishuMode : null;
+  const feishuMode = explicitMode || (!feishuAppId && feishuWebhookUrl ? 'webhook' : 'sdk');
+
+  return stripUndefined({
+    ...raw,
+    id: 'default',
+    feishuMode,
+    feishuDomain,
+    feishuAppId,
+    feishuAppSecret,
+    feishuReceiveIdType,
+    feishuReceiveId,
+    feishuWebhookUrl,
+    feishuSecret: feishuSigningSecret,
+    feishuSigningSecret,
+    googleClientId: String(raw.googleClientId ?? '').trim(),
+  });
+}
+
+export function buildFeishuDeliveryConfig(secrets = {}) {
+  const normalized = normalizeSecretsRecord(secrets || {});
+  return {
+    mode: normalized.feishuMode,
+    domain: normalized.feishuDomain,
+    appId: normalized.feishuAppId,
+    appSecret: normalized.feishuAppSecret,
+    receiveId: normalized.feishuReceiveId,
+    receiveIdType: normalized.feishuReceiveIdType,
+    webhookUrl: normalized.feishuWebhookUrl,
+    secret: normalized.feishuSigningSecret || normalized.feishuSecret || '',
+  };
+}
+
 function createInitialSecrets(overrides = {}) {
   const nowIso = new Date().toISOString();
   const feishuSecret =
@@ -175,11 +227,33 @@ function createInitialSecrets(overrides = {}) {
     process.env.FEISHU_SECRET ??
     process.env.FEISHU_SIGNING_SECRET ??
     '';
-  return {
+  const feishuWebhookUrl = overrides.feishuWebhookUrl ?? process.env.FEISHU_WEBHOOK_URL ?? '';
+  const feishuAppId = overrides.feishuAppId ?? process.env.FEISHU_APP_ID ?? '';
+  const feishuAppSecret = overrides.feishuAppSecret ?? process.env.FEISHU_APP_SECRET ?? '';
+  const feishuReceiveId = overrides.feishuReceiveId ?? process.env.FEISHU_RECEIVE_ID ?? '';
+  const feishuReceiveIdType =
+    overrides.feishuReceiveIdType ?? process.env.FEISHU_RECEIVE_ID_TYPE ?? 'chat_id';
+  const feishuDomain = overrides.feishuDomain ?? process.env.FEISHU_DOMAIN ?? 'feishu';
+  const envMode = process.env.FEISHU_MODE;
+  const explicitMode =
+    overrides.feishuMode === 'sdk' || overrides.feishuMode === 'webhook'
+      ? overrides.feishuMode
+      : envMode === 'sdk' || envMode === 'webhook'
+        ? envMode
+        : null;
+  const feishuMode = explicitMode || (!feishuAppId && feishuWebhookUrl ? 'webhook' : 'sdk');
+
+  return normalizeSecretsRecord({
     id: 'default',
     cronSecret: overrides.cronSecret || crypto.randomBytes(24).toString('hex'),
     workerSecret: overrides.workerSecret || crypto.randomBytes(24).toString('hex'),
-    feishuWebhookUrl: overrides.feishuWebhookUrl ?? process.env.FEISHU_WEBHOOK_URL ?? '',
+    feishuMode,
+    feishuDomain,
+    feishuAppId,
+    feishuAppSecret,
+    feishuReceiveIdType,
+    feishuReceiveId,
+    feishuWebhookUrl,
     feishuSecret,
     feishuSigningSecret: feishuSecret,
     googleClientId:
@@ -188,7 +262,7 @@ function createInitialSecrets(overrides = {}) {
       process.env.VITE_GOOGLE_CLIENT_ID ??
       '',
     updatedAt: nowIso,
-  };
+  });
 }
 
 function normalizeSecretsPatch(existing, patch = {}) {
@@ -198,7 +272,14 @@ function normalizeSecretsPatch(existing, patch = {}) {
   } else if (patch.feishuSigningSecret !== undefined && patch.feishuSecret === undefined) {
     next.feishuSecret = patch.feishuSigningSecret;
   }
-  return stripUndefined(next);
+  if (patch.feishuMode === undefined) {
+    if (patch.feishuAppId) {
+      next.feishuMode = 'sdk';
+    } else if (patch.feishuWebhookUrl && !next.feishuAppId) {
+      next.feishuMode = 'webhook';
+    }
+  }
+  return normalizeSecretsRecord(next);
 }
 
 function mergeSourcesList(existingSources = [], incomingSources = []) {
@@ -682,7 +763,9 @@ export function createMemoryStore(options = {}) {
     async getSecrets() {
       await ensureSeeded();
       return clone(
-        collections[COLLECTIONS.SERVER_SECRETS].get('default') || createInitialSecrets()
+        normalizeSecretsRecord(
+          collections[COLLECTIONS.SERVER_SECRETS].get('default') || createInitialSecrets()
+        )
       );
     },
 
@@ -1330,7 +1413,7 @@ export function createFirestoreStore(options = {}) {
         await db.collection(COLLECTIONS.SERVER_SECRETS).doc('default').set(initial);
         return initial;
       }
-      return { id: 'default', ...snap.data() };
+      return normalizeSecretsRecord({ id: 'default', ...snap.data() });
     },
 
     async saveSecrets(patch) {

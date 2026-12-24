@@ -202,11 +202,21 @@
     },
     "ServerSecrets": {
       "title": "ServerSecrets",
-      "description": "Server-only sensitive credentials (Feishu webhook URL, signing secret, Cron secret, Worker secret, OAuth client ID). Strictly inaccessible to browser clients.",
+      "description": "Server-only sensitive credentials (Official Feishu Open Platform SDK App ID/Secret/target, optional legacy Webhook URL & signing secret, Cron secret, Worker secret, OAuth client ID). Strictly inaccessible to browser clients.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 64 },
+        "feishuMode": { "type": "string", "enum": ["sdk", "webhook"] },
+        "feishuDomain": { "type": "string", "enum": ["feishu", "lark"] },
+        "feishuAppId": { "type": "string", "maxLength": 128 },
+        "feishuAppSecret": { "type": "string", "maxLength": 256 },
+        "feishuReceiveIdType": {
+          "type": "string",
+          "enum": ["chat_id", "open_id", "user_id", "union_id", "email"]
+        },
+        "feishuReceiveId": { "type": "string", "maxLength": 256 },
         "feishuWebhookUrl": { "type": "string", "maxLength": 2048 },
+        "feishuSigningSecret": { "type": "string", "maxLength": 256 },
         "feishuSecret": { "type": "string", "maxLength": 256 },
         "cronSecret": { "type": "string", "maxLength": 256 },
         "workerSecret": { "type": "string", "maxLength": 256 },

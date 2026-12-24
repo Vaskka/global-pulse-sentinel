@@ -78,11 +78,13 @@ function getAgyHealthBadge(health) {
 export default function AgyOpsBackup({
   overview,
   settings,
+  secrets,
   backups = [],
   pendingBackupDates = [],
   logs = [],
   onSaveSettings,
   onRefreshBackups,
+  onOpenFeishuSetup,
   onNotify,
 }) {
   const [form, setForm] = useState({
@@ -470,6 +472,40 @@ export default function AgyOpsBackup({
             >
               {savingSettings ? '正在保存…' : '保存全部策略'}
             </button>
+          </div>
+
+          <div className="rounded-lg border border-[#E4E0D8] bg-[#F7F5F0] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 min-w-0">
+              <span
+                className={`h-2 w-2 rounded-full shrink-0 ${
+                  secrets?.feishuConfigured ?? overview?.feishuConfigured
+                    ? 'bg-emerald-600'
+                    : 'bg-amber-600'
+                }`}
+                aria-hidden="true"
+              />
+              <span className="text-[#334155] truncate">
+                当前飞书通道：
+                <strong className="text-[#0F172A] ml-1">
+                  {!(secrets?.feishuConfigured ?? overview?.feishuConfigured)
+                    ? '尚未绑定（推荐官方应用 SDK）'
+                    : (secrets?.feishuMode || overview?.feishuMode || 'sdk') === 'webhook'
+                      ? '群自定义 Webhook（旧版兼容）'
+                      : `飞书开放平台应用 SDK（${
+                          secrets?.feishuDomain === 'lark' ? 'Lark 国际版' : '飞书中国版'
+                        }${secrets?.feishuReceiveIdType ? ` · ${secrets.feishuReceiveIdType}` : ''}）`}
+                </strong>
+              </span>
+            </div>
+            {onOpenFeishuSetup && (
+              <button
+                type="button"
+                onClick={onOpenFeishuSetup}
+                className="shrink-0 text-[11px] font-medium text-[#0F172A] underline underline-offset-4 hover:text-indigo-800 cursor-pointer"
+              >
+                编辑飞书通道配置
+              </button>
+            )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">

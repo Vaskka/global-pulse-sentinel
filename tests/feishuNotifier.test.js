@@ -2,6 +2,10 @@ import crypto from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import {
   computeFeishuSignature,
+  inferReceiveIdType,
+  isFeishuConfigured,
+  createFeishuClient,
+  listFeishuChats,
   buildBreakingCard,
   buildDigestCards,
   buildQuotaAlertCard,
@@ -273,5 +277,268 @@ describe('feishuNotifier', () => {
     });
     expect(httpErrRes.ok).toBe(false);
     expect(httpErrRes.status).toBe(500);
+    expect(httpErrRes.mode).toBe('webhook');
+  });
+
+  describe('Official Feishu Open Platform SDK (@larksuiteoapi/node-sdk)', () => {
+    it('infers receive_id_type accurately from prefixes/email and honors explicit valid overrides', () => {
+      expect(inferReceiveIdType('oc_1234567890')).toBe('chat_id');
+      expect(inferReceiveIdType('ou_abcdef1234')).toBe('open_id');
+      expect(inferReceiveIdType('on_xyz9876543')).toBe('union_id');
+      expect(inferReceiveIdType('vaskka.dev@gmail.com')).toBe('email');
+      expect(inferReceiveIdType('unknown_raw_id')).toBe('chat_id');
+
+      // Explicit valid type wins over prefix
+      expect(inferReceiveIdType('emp_001', 'user_id')).toBe('user_id');
+      expect(inferReceiveIdType('oc_123', 'open_id')).toBe('open_id');
+      // Invalid explicit type falls back to auto-inference
+      expect(inferReceiveIdType('ou_999', 'invalid_type')).toBe('open_id');
+    });
+
+    it('detects Feishu configuration completeness for both SDK and legacy Webhook modes', () => {
+      expect(isFeishuConfigured({})).toBe(false);
+      expect(
+        isFeishuConfigured({
+          feishuMode: 'sdk',
+          feishuAppId: 'cli_test',
+          feishuAppSecret: 'sec_test',
+        })
+      ).toBe(false); // missing receiveId
+      expect(
+        isFeishuConfigured({
+          feishuMode: 'sdk',
+          feishuAppId: 'cli_test',
+          feishuAppSecret: 'sec_test',
+          feishuReceiveId: 'oc_group_1',
+        })
+      ).toBe(true);
+      expect(
+        isFeishuConfigured({
+          feishuMode: 'webhook',
+          feishuWebhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/abc',
+        })
+      ).toBe(true);
+      // Unset mode falls back cleanly to legacy webhook
+      expect(
+        isFeishuConfigured({
+          feishuWebhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/abc',
+        })
+      ).toBe(true);
+    });
+
+    it('caches lark.Client instances per (domain, appId, appSecret) tuple', () => {
+      const c1 = createFeishuClient({
+        appId: 'cli_cache_test',
+        appSecret: 'secret_cache_1',
+        domain: 'feishu',
+      });
+      const c2 = createFeishuClient({
+        appId: 'cli_cache_test',
+        appSecret: 'secret_cache_1',
+        domain: 'feishu',
+      });
+      const cLark = createFeishuClient({
+        appId: 'cli_cache_test',
+        appSecret: 'secret_cache_1',
+        domain: 'lark',
+      });
+      expect(c1).toBe(c2);
+      expect(c1).not.toBe(cLark);
+      expect(typeof c1.im.v1.message.create).toBe('function');
+      expect(typeof c1.im.v1.chat.list).toBe('function');
+    });
+
+    it('sends interactive cards via official SDK im.v1.message.create with serialized JSON content and receive_id_type', async () => {
+      const card = buildTestCard({ consoleUrl: 'https://sentinel.cloud.run', mode: 'sdk' });
+      const createMock = vi.fn().mockResolvedValue({
+        code: 0,
+        msg: 'ok',
+        data: { message_id: 'om_test_msg_001', chat_id: 'oc_group_alpha' },
+      });
+      const mockClient = {
+        im: { v1: { message: { create: createMock } } },
+      };
+
+      const res = await sendFeishuCard({
+        mode: 'sdk',
+        appId: 'cli_app_1',
+        appSecret: 'sec_app_1',
+        receiveId: 'oc_group_alpha',
+        uuid: 'req-idemp-123',
+        card,
+        clientImpl: mockClient,
+      });
+
+      expect(res.ok).toBe(true);
+      expect(res.mode).toBe('sdk');
+      expect(res.code).toBe(0);
+      expect(res.messageId).toBe('om_test_msg_001');
+      expect(createMock).toHaveBeenCalledTimes(1);
+      expect(createMock).toHaveBeenCalledWith({
+        params: { receive_id_type: 'chat_id' },
+        data: {
+          receive_id: 'oc_group_alpha',
+          msg_type: 'interactive',
+          content: JSON.stringify(card),
+          uuid: 'req-idemp-123',
+        },
+      });
+
+      // Also verifies direct email DM inference via im.message.create fallback
+      const createLegacyPathMock = vi.fn().mockResolvedValue({
+        code: 0,
+        msg: 'ok',
+        data: { message_id: 'om_dm_email_002' },
+      });
+      const dmRes = await sendFeishuCard({
+        mode: 'sdk',
+        receiveId: 'vaskka.dev@gmail.com',
+        card,
+        clientImpl: { im: { message: { create: createLegacyPathMock } } },
+      });
+      expect(dmRes.ok).toBe(true);
+      expect(dmRes.messageId).toBe('om_dm_email_002');
+      expect(createLegacyPathMock).toHaveBeenCalledWith({
+        params: { receive_id_type: 'email' },
+        data: {
+          receive_id: 'vaskka.dev@gmail.com',
+          msg_type: 'interactive',
+          content: JSON.stringify(card),
+        },
+      });
+    });
+
+    it('returns clear Chinese troubleshooting diagnostics for Feishu OpenAPI error codes (both resolved and axios-rejected)', async () => {
+      const card = buildTestCard({ mode: 'sdk' });
+
+      // 99991672: missing im:message:send_as_bot permission (resolved response)
+      const permRes = await sendFeishuCard({
+        mode: 'sdk',
+        receiveId: 'oc_group_1',
+        card,
+        clientImpl: {
+          im: {
+            v1: {
+              message: {
+                create: vi.fn().mockResolvedValue({ code: 99991672, msg: 'Access denied' }),
+              },
+            },
+          },
+        },
+      });
+      expect(permRes.ok).toBe(false);
+      expect(permRes.code).toBe(99991672);
+      expect(permRes.error).toContain('im:message:send_as_bot');
+
+      // 230002: bot not in group (axios-rejected error object)
+      const axiosErr = Object.assign(new Error('Request failed with status code 400'), {
+        response: { status: 400, data: { code: 230002, msg: 'Bot/User can NOT be out of the chat' } },
+      });
+      const notInChatRes = await sendFeishuCard({
+        mode: 'sdk',
+        receiveId: 'oc_group_missing',
+        card,
+        clientImpl: {
+          im: { v1: { message: { create: vi.fn().mockRejectedValue(axiosErr) } } },
+        },
+      });
+      expect(notInChatRes.ok).toBe(false);
+      expect(notInChatRes.code).toBe(230002);
+      expect(notInChatRes.error).toContain('机器人未在目标群内');
+
+      // 230001: invalid receive_id
+      const badIdRes = await sendFeishuCard({
+        mode: 'sdk',
+        receiveId: 'bad_id',
+        card,
+        clientImpl: {
+          im: {
+            v1: {
+              message: {
+                create: vi.fn().mockResolvedValue({ code: 230001, msg: 'invalid receive_id' }),
+              },
+            },
+          },
+        },
+      });
+      expect(badIdRes.ok).toBe(false);
+      expect(badIdRes.code).toBe(230001);
+      expect(badIdRes.error).toContain('接收目标 ID 无效');
+
+      // 99991663: invalid App ID/Secret (SDK array rejection format)
+      const badCredRes = await sendFeishuCard({
+        mode: 'sdk',
+        receiveId: 'oc_1',
+        card,
+        clientImpl: {
+          im: {
+            v1: {
+              message: {
+                create: vi
+                  .fn()
+                  .mockRejectedValue([
+                    new Error('400'),
+                    { code: 99991663, msg: 'invalid app_secret' },
+                  ]),
+              },
+            },
+          },
+        },
+      });
+      expect(badCredRes.ok).toBe(false);
+      expect(badCredRes.code).toBe(99991663);
+      expect(badCredRes.error).toContain('应用凭证无效');
+    });
+
+    it('lists bot chats via im.v1.chat.list and reports im:chat:readonly guidance on 99991672', async () => {
+      const listMock = vi.fn().mockResolvedValue({
+        code: 0,
+        msg: 'ok',
+        data: {
+          items: [
+            {
+              chat_id: 'oc_intel_hq',
+              name: '全球情报推送群',
+              description: '7x24 突发与早晚报',
+              avatar: 'https://img.feishu.cn/a.png',
+              chat_mode: 'group',
+            },
+          ],
+          has_more: false,
+        },
+      });
+
+      const res = await listFeishuChats({
+        pageSize: 30,
+        clientImpl: { im: { v1: { chat: { list: listMock } } } },
+      });
+      expect(res.ok).toBe(true);
+      expect(res.chats).toEqual([
+        {
+          chatId: 'oc_intel_hq',
+          name: '全球情报推送群',
+          description: '7x24 突发与早晚报',
+          avatar: 'https://img.feishu.cn/a.png',
+          chatMode: 'group',
+        },
+      ]);
+      expect(listMock).toHaveBeenCalledWith({ params: { page_size: 30 } });
+
+      // Missing im:chat:readonly scope
+      const permErr = await listFeishuChats({
+        clientImpl: {
+          im: {
+            v1: {
+              chat: {
+                list: vi.fn().mockResolvedValue({ code: 99991672, msg: 'no scope' }),
+              },
+            },
+          },
+        },
+      });
+      expect(permErr.ok).toBe(false);
+      expect(permErr.code).toBe(99991672);
+      expect(permErr.error).toContain('im:chat:readonly');
+    });
   });
 });

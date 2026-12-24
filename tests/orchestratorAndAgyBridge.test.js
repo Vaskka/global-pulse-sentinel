@@ -509,4 +509,110 @@ describe('orchestrator & AGY bridge end-to-end 7x24 lifecycle', () => {
       'evt-starred-archived',
     ]);
   });
+
+  it('delivers breaking, morning digest, quota-exhausted alert, and recovery cards end-to-end via Official Feishu SDK mode', async () => {
+    const store = createMemoryStore();
+    await store.ensureSeeded();
+    await store.saveSecrets({
+      feishuMode: 'sdk',
+      feishuDomain: 'feishu',
+      feishuAppId: 'cli_sdk_e2e_001',
+      feishuAppSecret: 'sdk_secret_e2e_xyz',
+      feishuReceiveIdType: 'chat_id',
+      feishuReceiveId: 'oc_intel_room_99',
+      feishuWebhookUrl: '', // Ensure legacy webhook is empty so SDK path is strictly exercised
+    });
+
+    const sdkCalls = [];
+    const createMessageMock = vi.fn(async (req) => {
+      sdkCalls.push({
+        receiveIdType: req?.params?.receive_id_type,
+        receiveId: req?.data?.receive_id,
+        msgType: req?.data?.msg_type,
+        card: JSON.parse(req?.data?.content || '{}'),
+      });
+      return {
+        code: 0,
+        msg: 'ok',
+        data: { message_id: `om_sdk_${sdkCalls.length}` },
+      };
+    });
+
+    const notifier = {
+      clientImpl: {
+        im: { v1: { message: { create: createMessageMock } } },
+      },
+    };
+    const getConsoleUrl = () => 'https://sentinel.example.run.app';
+    const agyBridge = createAgyBridge({ store, notifier, getConsoleUrl });
+    const orchestrator = createOrchestrator({
+      store,
+      fetchDueSourcesImpl: async () => ({
+        items: [],
+        sourceUpdates: [],
+        stats: { due: 0, fetched: 0, failed: 0 },
+      }),
+      notifier,
+      agyBridge,
+      getConsoleUrl,
+    });
+
+    // 1. Active-hours breaking push via SDK
+    await agyBridge.submitResults(
+      {
+        events: [
+          {
+            domain: 'tech_ai',
+            titleZh: '官方 SDK 实测：新一代通用推理模型正式发布',
+            summaryZh: '检验通过飞书自建应用 SDK 推送红色突发交互卡片。',
+            importanceScore: 9.1,
+            isBreaking: true,
+            sources: [{ sourceName: 'OpenAI', url: 'https://openai.com/news/test' }],
+          },
+        ],
+      },
+      { now: new Date('2026-12-24T10:30:00+08:00') }
+    );
+
+    expect(sdkCalls).toHaveLength(1);
+    expect(sdkCalls[0].receiveIdType).toBe('chat_id');
+    expect(sdkCalls[0].receiveId).toBe('oc_intel_room_99');
+    expect(sdkCalls[0].msgType).toBe('interactive');
+    expect(sdkCalls[0].card.header.template).toBe('red');
+
+    // 2. Quota exhausted orange alert + healthy recovery green card via SDK
+    await agyBridge.reportStatus(
+      { status: 'quota_exhausted', message: 'AGY daily quota reached' },
+      { now: new Date('2026-12-24T11:00:00+08:00') }
+    );
+    expect(sdkCalls.some((c) => c.card.header.template === 'orange')).toBe(true);
+
+    await agyBridge.submitResults(
+      {
+        events: [
+          {
+            domain: 'science',
+            titleZh: '官方 SDK 恢复测试：量子纠错新进展',
+            summaryZh: '验证 AGY 恢复后通过官方 SDK 发送绿色恢复卡片。',
+            importanceScore: 7.8,
+            isBreaking: false,
+            sources: [{ sourceName: 'Nature', url: 'https://nature.com/test' }],
+          },
+        ],
+      },
+      { now: new Date('2026-12-24T12:00:00+08:00') }
+    );
+    expect(sdkCalls.some((c) => c.card.header.template === 'green')).toBe(true);
+
+    // 3. Evening digest card via SDK
+    await orchestrator.runTick({
+      now: new Date('2026-12-24T20:06:00+08:00'),
+      trigger: 'cron',
+    });
+    const blueDigestCall = sdkCalls.find((c) => c.card.header.template === 'blue');
+    expect(blueDigestCall).toBeDefined();
+    expect(blueDigestCall.receiveIdType).toBe('chat_id');
+    expect(blueDigestCall.receiveId).toBe('oc_intel_room_99');
+    expect(JSON.stringify(blueDigestCall.card)).toContain('官方 SDK 实测');
+  });
 });

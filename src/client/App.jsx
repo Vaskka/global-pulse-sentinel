@@ -156,13 +156,21 @@ export default function App() {
     if (resolved?.googleClientId) {
       configureGoogleClientId(resolved.googleClientId);
     }
-    const configured = Boolean(
+    const sdkConfigured = Boolean(
+      resolved?.feishuAppId && resolved?.feishuAppSecretConfigured && resolved?.feishuReceiveId
+    );
+    const webhookConfigured = Boolean(
       resolved?.feishuWebhookConfigured ??
         resolved?.hasFeishuWebhook ??
-        resolved?.feishuConfigured ??
         resolved?.configured?.feishuWebhook ??
+        resolved?.feishuWebhookMasked ??
         resolved?.feishuWebhookUrlMasked ??
         resolved?.masked?.feishuWebhookUrl
+    );
+    const configured = Boolean(
+      resolved?.feishuConfigured !== undefined
+        ? resolved.feishuConfigured
+        : sdkConfigured || webhookConfigured
     );
     if (!userToggledSetupRef.current) {
       setSetupOpen(!configured);
@@ -413,7 +421,7 @@ export default function App() {
 
   async function handleRepushDigest(digestId) {
     await api.repushDigest(digestId);
-    notify('简报已重新推送至飞书群聊', 'success');
+    notify('简报已重新推送至飞书', 'success');
     const data = await api.listDigests(30);
     setDigests(extractArray(data, ['digests', 'items']));
   }
@@ -452,6 +460,12 @@ export default function App() {
     if (ov) setOverview(ov);
   }
 
+  async function handleSecretsUpdated() {
+    await refreshSecrets();
+    const ov = await api.getOverview().catch(() => null);
+    if (ov) setOverview(ov);
+  }
+
   // Strictly gate the entire workstation behind verified owner sign-in
   if (!authReady || initError || !verifiedOwner) {
     return (
@@ -476,6 +490,19 @@ export default function App() {
       : agyStatus === 'offline' || agyStatus === 'degraded' || agyStatus === 'error'
         ? { dot: 'bg-rose-600', text: '算法兜底接管' }
         : { dot: 'bg-emerald-600', text: 'AGY 精炼正常' };
+
+  const feishuConfigured = Boolean(
+    secrets?.feishuConfigured ??
+      overview?.feishuConfigured ??
+      (secrets?.feishuAppId && secrets?.feishuAppSecretConfigured && secrets?.feishuReceiveId) ??
+      secrets?.feishuWebhookConfigured
+  );
+  const feishuMode = secrets?.feishuMode || overview?.feishuMode || 'sdk';
+  const feishuHeaderLabel = !feishuConfigured
+    ? '飞书待配置'
+    : feishuMode === 'webhook'
+      ? '飞书 Webhook'
+      : '飞书官方 SDK';
 
   const breakingThreshold = Number(settings?.breakingThreshold ?? 8.5);
   const pendingBackupCount = pendingBackupDates.length;
@@ -503,10 +530,6 @@ export default function App() {
                 <span>{agyHeaderTone.text}</span>
               </div>
 
-              <span className="hidden lg:inline font-mono-tabular text-[11px] text-[#64748B]">
-                北京时间 {beijingTime}
-              </span>
-
               <button
                 type="button"
                 onClick={() => {
@@ -515,9 +538,19 @@ export default function App() {
                 }}
                 className="inline-flex items-center gap-1.5 rounded-md border border-[#D4CFC4] bg-white px-2.5 py-1.5 text-xs font-medium text-[#334155] hover:bg-[#F7F5F0] transition cursor-pointer"
               >
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    feishuConfigured ? 'bg-emerald-600' : 'bg-amber-600'
+                  }`}
+                  aria-hidden="true"
+                />
                 <Settings2 className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>飞书 / AGY 接入</span>
+                <span>{feishuHeaderLabel} / AGY 接入</span>
               </button>
+
+              <span className="hidden lg:inline font-mono-tabular text-[11px] text-[#64748B]">
+                北京时间 {beijingTime}
+              </span>
 
               <span
                 title={`已验证所有者：${user?.email}`}
@@ -602,7 +635,7 @@ export default function App() {
             userToggledSetupRef.current = true;
             setSetupOpen((v) => !v);
           }}
-          onSecretsUpdated={refreshSecrets}
+          onSecretsUpdated={handleSecretsUpdated}
           onNotify={notify}
         />
 
@@ -651,11 +684,17 @@ export default function App() {
           <AgyOpsBackup
             overview={overview}
             settings={settings}
+            secrets={secrets}
             backups={backups}
             pendingBackupDates={pendingBackupDates}
             logs={logs}
             onSaveSettings={handleSaveSettings}
             onRefreshBackups={refreshBackups}
+            onOpenFeishuSetup={() => {
+              userToggledSetupRef.current = true;
+              setSetupOpen(true);
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
             onNotify={notify}
           />
         )}

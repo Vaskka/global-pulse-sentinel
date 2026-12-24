@@ -1,13 +1,233 @@
 /**
- * Feishu (Lark) Custom Bot Webhook v2 interactive card builder,
- * HMAC-SHA256 signer, 24KB auto-splitter, and HTTP sender.
+ * Feishu (Lark) Open Platform official SDK (@larksuiteoapi/node-sdk) + legacy Webhook v2
+ * interactive card builder, HMAC-SHA256 signer, 24KB auto-splitter, chat discovery, and sender.
  */
 
 import crypto from 'node:crypto';
+import * as lark from '@larksuiteoapi/node-sdk';
 import { DOMAINS } from '../sources/defaultSources.js';
 import { getZonedParts } from '../utils/time.js';
 
 const DOMAIN_ORDER = ['tech_ai', 'geopolitics', 'macro_finance', 'science'];
+const VALID_RECEIVE_ID_TYPES = new Set([
+  'chat_id',
+  'open_id',
+  'user_id',
+  'union_id',
+  'email',
+]);
+const MAX_CACHED_CLIENTS = 20;
+
+/** @type {Map<string, lark.Client>} */
+const feishuClientCache = new Map();
+
+/**
+ * Resolve receive_id_type for Feishu OpenAPI messaging.
+ * Honors explicit valid type; otherwise auto-detects from ID prefix / email format.
+ * @param {string} receiveId
+ * @param {string} [explicitType]
+ * @returns {'chat_id'|'open_id'|'user_id'|'union_id'|'email'}
+ */
+export function inferReceiveIdType(receiveId, explicitType) {
+  const explicit =
+    typeof explicitType === 'string' ? explicitType.trim().toLowerCase() : '';
+  if (VALID_RECEIVE_ID_TYPES.has(explicit)) {
+    return /** @type {'chat_id'|'open_id'|'user_id'|'union_id'|'email'} */ (explicit);
+  }
+
+  const id = String(receiveId || '').trim();
+  if (id.startsWith('oc_')) return 'chat_id';
+  if (id.startsWith('ou_')) return 'open_id';
+  if (id.startsWith('on_')) return 'union_id';
+  if (id.includes('@')) return 'email';
+  return 'chat_id';
+}
+
+function normalizeFeishuDeliveryFields(input = {}) {
+  if (!input || typeof input !== 'object') {
+    return {
+      mode: '',
+      domain: 'feishu',
+      appId: '',
+      appSecret: '',
+      receiveId: '',
+      receiveIdType: 'chat_id',
+      webhookUrl: '',
+      secret: '',
+    };
+  }
+
+  const rawMode = String(input.mode ?? input.feishuMode ?? '').trim().toLowerCase();
+  const mode = rawMode === 'webhook' || rawMode === 'sdk' ? rawMode : '';
+  const rawDomain = String(input.domain ?? input.feishuDomain ?? 'feishu')
+    .trim()
+    .toLowerCase();
+  const domain = rawDomain === 'lark' ? 'lark' : 'feishu';
+  const appId = String(input.appId ?? input.feishuAppId ?? '').trim();
+  const appSecret = String(input.appSecret ?? input.feishuAppSecret ?? '').trim();
+  const receiveId = String(input.receiveId ?? input.feishuReceiveId ?? '').trim();
+  const receiveIdType = inferReceiveIdType(
+    receiveId,
+    input.receiveIdType ?? input.feishuReceiveIdType
+  );
+  const webhookUrl = String(input.webhookUrl ?? input.feishuWebhookUrl ?? '').trim();
+  const secret = String(input.secret ?? input.feishuSigningSecret ?? '').trim();
+
+  return {
+    mode,
+    domain,
+    appId,
+    appSecret,
+    receiveId,
+    receiveIdType,
+    webhookUrl,
+    secret,
+  };
+}
+
+/**
+ * Determine whether Feishu delivery credentials are completely configured
+ * (accepts either flat delivery config or `server_secrets` shape).
+ * @param {object} configOrSecrets
+ * @returns {boolean}
+ */
+export function isFeishuConfigured(configOrSecrets) {
+  if (!configOrSecrets || typeof configOrSecrets !== 'object') return false;
+  const cfg = normalizeFeishuDeliveryFields(configOrSecrets);
+  const hasSdk = Boolean(cfg.appId && cfg.appSecret && cfg.receiveId);
+  const hasWebhook = Boolean(cfg.webhookUrl);
+
+  if (cfg.mode === 'webhook') return hasWebhook;
+  if (cfg.mode === 'sdk') return hasSdk;
+  // Unset mode: SDK takes precedence, gracefully falling back to legacy webhook
+  return hasSdk || hasWebhook;
+}
+
+/**
+ * Create (or retrieve cached) official Feishu Open Platform SDK client so
+ * `tenant_access_token` is automatically cached & refreshed across invocations.
+ * @param {{ appId: string, appSecret: string, domain?: 'feishu'|'lark' }} params
+ * @returns {lark.Client}
+ */
+export function createFeishuClient({ appId, appSecret, domain = 'feishu' } = {}) {
+  const cleanAppId = String(appId || '').trim();
+  const cleanAppSecret = String(appSecret || '').trim();
+  if (!cleanAppId || !cleanAppSecret) {
+    throw new Error('缺少飞书 App ID 或 App Secret，无法初始化官方 SDK 客户端');
+  }
+
+  const normalizedDomain =
+    String(domain || 'feishu').trim().toLowerCase() === 'lark' ? 'lark' : 'feishu';
+  const cacheKey = crypto
+    .createHash('sha256')
+    .update(`${normalizedDomain}|${cleanAppId}|${cleanAppSecret}`)
+    .digest('hex');
+
+  const cached = feishuClientCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  const client = new lark.Client({
+    appId: cleanAppId,
+    appSecret: cleanAppSecret,
+    appType: lark.AppType.SelfBuild,
+    domain: normalizedDomain === 'lark' ? lark.Domain.Lark : lark.Domain.Feishu,
+    loggerLevel: lark.LoggerLevel.warn,
+  });
+
+  if (feishuClientCache.size >= MAX_CACHED_CLIENTS) {
+    const oldestKey = feishuClientCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      feishuClientCache.delete(oldestKey);
+    }
+  }
+  feishuClientCache.set(cacheKey, client);
+  return client;
+}
+
+function extractOpenApiErrorPayload(errOrRes) {
+  if (!errOrRes) {
+    return { code: null, msg: '', status: 0, data: null };
+  }
+
+  // Some @larksuiteoapi/node-sdk error handlers reject with [axiosErr, responseData]
+  if (Array.isArray(errOrRes)) {
+    const first = errOrRes[0];
+    const second = errOrRes[1];
+    const respData = second || first?.response?.data || null;
+    const rawCode = respData?.code ?? first?.code;
+    const code = rawCode !== undefined && rawCode !== null && !Number.isNaN(Number(rawCode))
+      ? Number(rawCode)
+      : null;
+    return {
+      code,
+      msg: String(respData?.msg || first?.message || ''),
+      status: Number(first?.response?.status || 0),
+      data: respData,
+    };
+  }
+
+  if (errOrRes instanceof Error || errOrRes?.response) {
+    const respData = errOrRes?.response?.data || null;
+    const rawCode = respData?.code ?? (typeof errOrRes?.code === 'number' ? errOrRes.code : null);
+    const code = rawCode !== undefined && rawCode !== null && !Number.isNaN(Number(rawCode))
+      ? Number(rawCode)
+      : null;
+    return {
+      code,
+      msg: String(respData?.msg || errOrRes?.message || ''),
+      status: Number(errOrRes?.response?.status || 0),
+      data: respData,
+    };
+  }
+
+  const rawCode = errOrRes.code;
+  const code = rawCode !== undefined && rawCode !== null && !Number.isNaN(Number(rawCode))
+    ? Number(rawCode)
+    : null;
+  return {
+    code,
+    msg: String(errOrRes.msg || ''),
+    status: 200,
+    data: errOrRes.data ?? errOrRes,
+  };
+}
+
+function formatFeishuOpenApiError(code, msg, context = 'send') {
+  const cleanMsg = String(msg || '').trim();
+  const numCode = code !== null && code !== undefined ? Number(code) : null;
+
+  switch (numCode) {
+    case 99991672:
+      return context === 'chats'
+        ? `权限不足（code 99991672）：请在飞书开放平台「权限管理」开通 im:chat:readonly（获取群组信息）权限并发布应用新版本。${cleanMsg ? `原始信息：${cleanMsg}` : ''}`
+        : `权限不足（code 99991672）：请在飞书开放平台「权限管理」开通 im:message:send_as_bot（以应用的身份发消息）权限并发布应用新版本。${cleanMsg ? `原始信息：${cleanMsg}` : ''}`;
+    case 10003:
+    case 10014:
+    case 99991663:
+    case 99991664:
+      return `应用凭证无效（code ${numCode}）：请检查 App ID、App Secret 是否填写正确，并确认所选平台（飞书中国版 / Lark 国际版）匹配。${cleanMsg ? `原始信息：${cleanMsg}` : ''}`;
+    case 230002:
+      return `机器人未在目标群内（code 230002）：请先将自建应用机器人添加到该飞书群聊，或点击「一键获取机器人所在群聊」重新选择目标群。${cleanMsg ? `原始信息：${cleanMsg}` : ''}`;
+    case 230001:
+      return `接收目标 ID 无效（code 230001）：请确认接收目标 ID（chat_id / open_id / email / user_id / union_id）与所选类型匹配。${cleanMsg ? `原始信息：${cleanMsg}` : ''}`;
+    case 230006:
+      return `应用未启用机器人能力（code 230006）：请在飞书开放平台应用「添加应用能力」中开启「机器人」并重新发布版本。${cleanMsg ? `原始信息：${cleanMsg}` : ''}`;
+    case 230013:
+      return `机器人无权向该用户发送私聊消息（code 230013）：请确认目标用户在应用的「可用范围」内并已发布最新版本。${cleanMsg ? `原始信息：${cleanMsg}` : ''}`;
+    case 230025:
+      return `交互卡片内容超过飞书大小限制（code 230025）：请缩短卡片内容长度。${cleanMsg ? `原始信息：${cleanMsg}` : ''}`;
+    case 99991400:
+    case 99991401:
+      return `飞书开放平台触发接口限流（code ${numCode}）：请稍后重试。${cleanMsg ? `原始信息：${cleanMsg}` : ''}`;
+    default:
+      if (numCode !== null) {
+        return `飞书开放平台调用失败（code ${numCode}）：${cleanMsg || '请检查应用凭证、权限配置与接收目标'}`;
+      }
+      return cleanMsg || '飞书开放平台请求失败，请检查网络连通性与应用凭证';
+  }
+}
 
 /**
  * Official Feishu Webhook v2 HMAC-SHA256 signature.
@@ -557,17 +777,24 @@ export function buildQuotaAlertCard(alertInfo = {}, { consoleUrl = '' } = {}) {
 }
 
 /**
- * Build a rich connectivity verification card confirming Webhook & HMAC signing work.
- * @param {{ consoleUrl?: string }} [options]
+ * Build a rich connectivity verification card confirming Feishu delivery works.
+ * @param {{ consoleUrl?: string, mode?: 'sdk'|'webhook'|string }} [options]
  * @returns {object}
  */
-export function buildTestCard({ consoleUrl = '' } = {}) {
+export function buildTestCard({ consoleUrl = '', mode = '' } = {}) {
   const ts = getZonedParts(new Date());
+  const channelLabel =
+    mode === 'webhook'
+      ? '飞书自定义机器人 Webhook 通道'
+      : mode === 'sdk'
+        ? '飞书开放平台官方应用机器人（SDK）通道'
+        : '飞书机器人消息通道';
+
   const elements = [
     {
       tag: 'markdown',
       content: [
-        '🎉 飞书自定义机器人 Webhook 通道与交互卡片渲染校验通过！',
+        `🎉 ${channelLabel}与交互卡片渲染校验通过！`,
         '',
         `• **检测时间**：${ts.dateKey} ${ts.hhmm} (Asia/Shanghai)`,
         '• **已启用能力**：高分重磅突发直推（>= 8.5 分）、08:00 / 20:00 智库早晚报、23:30–07:30 夜间静默延后、AGY 额度告警与自动算法兜底',
@@ -603,31 +830,277 @@ export function buildTestCard({ consoleUrl = '' } = {}) {
 }
 
 /**
- * Send an interactive card payload to a Feishu Webhook URL with optional v2 signing.
- * Checks both HTTP status and Feishu JSON `code === 0` (or legacy `StatusCode === 0`).
+ * Discover Feishu groups the self-built bot has joined via official SDK `im.v1.chat.list`.
  *
  * @param {{
- *   webhookUrl: string,
- *   secret?: string,
- *   card: object,
- *   fetchImpl?: typeof fetch,
- *   timeoutMs?: number
- * }} params
- * @returns {Promise<{ ok: boolean, status: number, code: number|null, error: string|null, data: object|null }>}
+ *   appId?: string,
+ *   appSecret?: string,
+ *   domain?: 'feishu'|'lark',
+ *   pageSize?: number,
+ *   clientImpl?: object
+ * }} [options]
+ * @returns {Promise<{
+ *   ok: boolean,
+ *   chats: Array<{ chatId: string, name: string, description: string, avatar: string, chatMode: string }>,
+ *   code: number|null,
+ *   msg: string,
+ *   error: string|null
+ * }>}
  */
-export async function sendFeishuCard({
+export async function listFeishuChats({
+  appId = '',
+  appSecret = '',
+  domain = 'feishu',
+  pageSize = 50,
+  clientImpl,
+} = {}) {
+  let client = clientImpl;
+  if (!client) {
+    const cleanAppId = String(appId || '').trim();
+    const cleanAppSecret = String(appSecret || '').trim();
+    if (!cleanAppId || !cleanAppSecret) {
+      return {
+        ok: false,
+        chats: [],
+        code: null,
+        msg: '',
+        error: '缺少飞书 App ID 或 App Secret，请先填写并保存应用凭证。',
+      };
+    }
+    try {
+      client = createFeishuClient({
+        appId: cleanAppId,
+        appSecret: cleanAppSecret,
+        domain,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        chats: [],
+        code: null,
+        msg: '',
+        error: String(err?.message || err || '初始化飞书 SDK 客户端失败'),
+      };
+    }
+  }
+
+  const listChatsFn =
+    typeof client?.im?.v1?.chat?.list === 'function'
+      ? (req) => client.im.v1.chat.list(req)
+      : typeof client?.im?.chat?.list === 'function'
+        ? (req) => client.im.chat.list(req)
+        : null;
+
+  if (!listChatsFn) {
+    return {
+      ok: false,
+      chats: [],
+      code: null,
+      msg: '',
+      error: '飞书 SDK 客户端缺少 im.v1.chat.list / im.chat.list 方法',
+    };
+  }
+
+  const size = Math.min(100, Math.max(1, Number(pageSize) || 50));
+
+  try {
+    const res = await listChatsFn({
+      params: { page_size: size },
+    });
+
+    const parsed = extractOpenApiErrorPayload(res);
+    if (parsed.code !== 0) {
+      return {
+        ok: false,
+        chats: [],
+        code: parsed.code,
+        msg: parsed.msg,
+        error: formatFeishuOpenApiError(parsed.code, parsed.msg, 'chats'),
+      };
+    }
+
+    const rawItems = Array.isArray(res?.data?.items) ? res.data.items : [];
+    const chats = rawItems
+      .filter((item) => item && typeof item === 'object')
+      .map((item) => ({
+        chatId: String(item.chat_id || item.chatId || ''),
+        name: String(item.name || '未命名群聊'),
+        description: String(item.description || ''),
+        avatar: String(item.avatar || ''),
+        chatMode: String(item.chat_mode || item.chatMode || 'group'),
+      }))
+      .filter((c) => Boolean(c.chatId));
+
+    return {
+      ok: true,
+      chats,
+      code: 0,
+      msg: parsed.msg || 'ok',
+      error: null,
+    };
+  } catch (err) {
+    const parsed = extractOpenApiErrorPayload(err);
+    return {
+      ok: false,
+      chats: [],
+      code: parsed.code,
+      msg: parsed.msg,
+      error: formatFeishuOpenApiError(parsed.code, parsed.msg, 'chats'),
+    };
+  }
+}
+
+async function sendViaFeishuSdk({
+  appId,
+  appSecret,
+  domain,
+  receiveId,
+  receiveIdType,
+  uuid,
+  card,
+  clientImpl,
+}) {
+  const cleanReceiveId = String(receiveId || '').trim();
+  if (!cleanReceiveId) {
+    return {
+      ok: false,
+      mode: 'sdk',
+      messageId: null,
+      status: 0,
+      code: null,
+      msg: '',
+      error: '缺少飞书接收目标 ID（receiveId），请选择机器人所在群聊或填写 open_id / email。',
+      data: null,
+    };
+  }
+
+  let client = clientImpl;
+  if (!client) {
+    const cleanAppId = String(appId || '').trim();
+    const cleanAppSecret = String(appSecret || '').trim();
+    if (!cleanAppId || !cleanAppSecret) {
+      return {
+        ok: false,
+        mode: 'sdk',
+        messageId: null,
+        status: 0,
+        code: null,
+        msg: '',
+        error: '缺少飞书 App ID 或 App Secret，请先在设置向导中配置自建应用凭证。',
+        data: null,
+      };
+    }
+    try {
+      client = createFeishuClient({
+        appId: cleanAppId,
+        appSecret: cleanAppSecret,
+        domain,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        mode: 'sdk',
+        messageId: null,
+        status: 0,
+        code: null,
+        msg: '',
+        error: String(err?.message || err || '初始化飞书 SDK 客户端失败'),
+        data: null,
+      };
+    }
+  }
+
+  const createMessageFn =
+    typeof client?.im?.v1?.message?.create === 'function'
+      ? (req) => client.im.v1.message.create(req)
+      : typeof client?.im?.message?.create === 'function'
+        ? (req) => client.im.message.create(req)
+        : null;
+
+  if (!createMessageFn) {
+    return {
+      ok: false,
+      mode: 'sdk',
+      messageId: null,
+      status: 0,
+      code: null,
+      msg: '',
+      error: '飞书 SDK 客户端缺少 im.v1.message.create / im.message.create 方法',
+      data: null,
+    };
+  }
+
+  const resolvedType = inferReceiveIdType(cleanReceiveId, receiveIdType);
+  const payloadData = {
+    receive_id: cleanReceiveId,
+    msg_type: 'interactive',
+    content: typeof card === 'string' ? card : JSON.stringify(card),
+  };
+  if (uuid && String(uuid).trim()) {
+    payloadData.uuid = String(uuid).trim().slice(0, 50);
+  }
+
+  try {
+    const res = await createMessageFn({
+      params: { receive_id_type: resolvedType },
+      data: payloadData,
+    });
+
+    const parsed = extractOpenApiErrorPayload(res);
+    if (parsed.code !== 0) {
+      return {
+        ok: false,
+        mode: 'sdk',
+        messageId: null,
+        status: parsed.status || 200,
+        code: parsed.code,
+        msg: parsed.msg,
+        error: formatFeishuOpenApiError(parsed.code, parsed.msg, 'send'),
+        data: parsed.data,
+      };
+    }
+
+    return {
+      ok: true,
+      mode: 'sdk',
+      messageId: res?.data?.message_id || null,
+      status: 200,
+      code: 0,
+      msg: parsed.msg || 'ok',
+      error: null,
+      data: res?.data ?? res,
+    };
+  } catch (err) {
+    const parsed = extractOpenApiErrorPayload(err);
+    return {
+      ok: false,
+      mode: 'sdk',
+      messageId: null,
+      status: parsed.status || 0,
+      code: parsed.code,
+      msg: parsed.msg,
+      error: formatFeishuOpenApiError(parsed.code, parsed.msg, 'send'),
+      data: parsed.data,
+    };
+  }
+}
+
+async function sendViaFeishuWebhook({
   webhookUrl,
   secret = '',
   card,
   fetchImpl = globalThis.fetch,
   timeoutMs = 10000,
-} = {}) {
+}) {
   const targetUrl = String(webhookUrl || '').trim();
   if (!targetUrl) {
     return {
       ok: false,
+      mode: 'webhook',
+      messageId: null,
       status: 0,
       code: null,
+      msg: '',
       error: 'Missing Feishu webhookUrl',
       data: null,
     };
@@ -646,7 +1119,10 @@ export async function sendFeishuCard({
   }
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), Math.max(1000, Number(timeoutMs) || 10000));
+  const timer = setTimeout(
+    () => controller.abort(),
+    Math.max(1000, Number(timeoutMs) || 10000)
+  );
 
   try {
     const response = await fetchImpl(targetUrl, {
@@ -676,16 +1152,17 @@ export async function sendFeishuCard({
         : data && data.StatusCode !== undefined
           ? Number(data.StatusCode)
           : null;
+    const msg = String(data?.msg || data?.StatusMessage || '');
 
     if (!response.ok) {
       return {
         ok: false,
+        mode: 'webhook',
+        messageId: null,
         status: response.status,
         code,
-        error:
-          data?.msg ||
-          data?.StatusMessage ||
-          `Feishu webhook HTTP ${response.status}`,
+        msg,
+        error: msg || `Feishu webhook HTTP ${response.status}`,
         data,
       };
     }
@@ -693,20 +1170,23 @@ export async function sendFeishuCard({
     if (code !== 0) {
       return {
         ok: false,
+        mode: 'webhook',
+        messageId: null,
         status: response.status,
         code,
-        error:
-          data?.msg ||
-          data?.StatusMessage ||
-          `Feishu webhook rejected payload (code=${String(code)})`,
+        msg,
+        error: msg || `Feishu webhook rejected payload (code=${String(code)})`,
         data,
       };
     }
 
     return {
       ok: true,
+      mode: 'webhook',
+      messageId: null,
       status: response.status,
       code: 0,
+      msg: msg || 'success',
       error: null,
       data,
     };
@@ -714,8 +1194,11 @@ export async function sendFeishuCard({
     const isAbort = err && err.name === 'AbortError';
     return {
       ok: false,
+      mode: 'webhook',
+      messageId: null,
       status: 0,
       code: null,
+      msg: '',
       error: isAbort
         ? `Feishu request timeout after ${timeoutMs}ms`
         : String(err?.message || err || 'Unknown Feishu delivery error'),
@@ -724,4 +1207,53 @@ export async function sendFeishuCard({
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * Send an interactive card via Official Feishu Open Platform SDK (primary)
+ * or legacy Custom Bot Webhook v2 (optional secondary mode).
+ *
+ * @param {object} options
+ * @returns {Promise<{
+ *   ok: boolean,
+ *   mode: 'sdk'|'webhook',
+ *   messageId: string|null,
+ *   status: number,
+ *   code: number|null,
+ *   msg: string,
+ *   error: string|null,
+ *   data: object|null
+ * }>}
+ */
+export async function sendFeishuCard(options = {}) {
+  const cfg = normalizeFeishuDeliveryFields(options);
+  const { card, uuid, clientImpl, fetchImpl = globalThis.fetch, timeoutMs = 10000 } = options;
+
+  const useWebhook =
+    cfg.mode === 'webhook' ||
+    (cfg.mode !== 'sdk' &&
+      !clientImpl &&
+      !(cfg.appId && cfg.appSecret && cfg.receiveId) &&
+      Boolean(cfg.webhookUrl));
+
+  if (useWebhook) {
+    return sendViaFeishuWebhook({
+      webhookUrl: cfg.webhookUrl,
+      secret: cfg.secret,
+      card,
+      fetchImpl,
+      timeoutMs,
+    });
+  }
+
+  return sendViaFeishuSdk({
+    appId: cfg.appId,
+    appSecret: cfg.appSecret,
+    domain: cfg.domain,
+    receiveId: cfg.receiveId,
+    receiveIdType: options.receiveIdType ?? options.feishuReceiveIdType,
+    uuid,
+    card,
+    clientImpl,
+  });
 }

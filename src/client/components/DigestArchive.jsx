@@ -89,12 +89,12 @@ export default function DigestArchive({
       await onRepushDigest?.(id);
       setFeedback({
         type: 'success',
-        message: `简报「${digest.periodKey || id}」已重新推送至飞书群聊。`,
+        message: `简报「${digest.periodKey || id}」已重新推送至飞书。`,
       });
     } catch (err) {
       setFeedback({
         type: 'error',
-        message: err?.message || '重推飞书简报失败，请检查飞书机器人配置。',
+        message: err?.message || '重推飞书简报失败，请检查飞书应用或推送配置。',
       });
     } finally {
       setRepushingId('');

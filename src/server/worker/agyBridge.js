@@ -2,9 +2,11 @@ import crypto from 'node:crypto';
 import {
   buildBreakingCard,
   buildQuotaAlertCard,
+  isFeishuConfigured,
   sendFeishuCard,
 } from '../push/feishuNotifier.js';
 import { DOMAINS } from '../sources/defaultSources.js';
+import { buildFeishuDeliveryConfig } from '../storage/firestoreStore.js';
 import {
   getActiveDigestSlot,
   getZonedParts,
@@ -74,13 +76,13 @@ export function createAgyBridge({
 
   async function sendCardIfConfigured(card) {
     const secrets = await store.getSecrets();
-    const webhookUrl = secrets?.feishuWebhookUrl || '';
-    if (!webhookUrl) {
-      return { sent: false, skipped: true, reason: 'no_webhook_configured' };
+    if (!isFeishuConfigured(secrets)) {
+      return { sent: false, skipped: true, reason: 'feishu_not_configured' };
     }
+    const deliveryConfig = buildFeishuDeliveryConfig(secrets);
     const response = await sendCardImpl({
-      webhookUrl,
-      secret: secrets.feishuSecret || secrets.feishuSigningSecret || '',
+      ...deliveryConfig,
+      ...(notifier.clientImpl ? { clientImpl: notifier.clientImpl } : {}),
       card,
     });
     if (response && typeof response === 'object' && response.ok === false) {

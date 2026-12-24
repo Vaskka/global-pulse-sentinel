@@ -7,12 +7,27 @@
 - **56+ 高信噪比权威信源**：覆盖「科技与 AI 前沿」「全球突发与地缘」「宏观经济与金融」「学术与基础科学突破」四大领域，支持 ETag/304 增量拉取与失败指数退避熔断。
 - **本地预过滤与 90% 压缩聚类**：黑名单噪音与高价值信号打分全部在服务端完成；**100% 原始唯一条目（含被过滤噪音）无损入库待冷存**，同时将通过过滤的多源报道聚类压缩后交由 AGY 精炼。
 - **双通道 AGY 订阅分析 + 零中断兜底**：支持 Antigravity Web `/automation` 与本地/云端 `agy` CLI 无头模式；若 AGY 订阅额度触顶或心跳超时，自动发送飞书橙色告警并无缝切换为纯算法双语兜底，恢复后发送绿色恢复卡片。
-- **飞书安全推送与夜间静默**：支持飞书 Webhook v2 HMAC-SHA256 签名校验、24KB 超长简报自动分卡、UTC+8 `23:30–07:30` 静默免打扰与早报「🌙 夜间重磅回顾」。
+- **飞书官方应用 SDK 推送与夜间静默**：默认采用飞书开放平台官方 Node.js SDK（`@larksuiteoapi/node-sdk`，自动缓存与刷新 `tenant_access_token`），支持一键拉取机器人所在群聊列表或通过 `email` / `open_id` 直接机器人私聊推送，并保留旧版 Webhook v2 HMAC-SHA256 兼容模式；内置 24KB 超长简报自动分卡、UTC+8 `23:30–07:30` 静默免打扰与早报「🌙 夜间重磅回顾」。
 - **100% 无损冷存门禁**：所有过期原始批次与低分事件在**收到 Google Drive 冷存确认与 SHA-256 校验前绝不清理**；高分（`>= 7.0`）、突发及已收藏情报永久保留。
 
 ---
 
-## 1. GitHub Actions 心跳配置（Secrets）
+## 1. 飞书开放平台官方机器人配置（推荐默认）
+
+系统默认通过官方 SDK（`@larksuiteoapi/node-sdk`）向飞书群聊或个人私聊发送交互式简报卡片，无需使用已受限的自定义群 Webhook（控制台仍保留旧版 Webhook 切换项以兼容历史配置）：
+
+1. **创建自建应用**：前往 [飞书开放平台](https://open.feishu.cn/app)（或 Lark Open Platform），创建企业自建应用，在「添加应用能力」中开启 **机器人** 能力，获取 `App ID`（`cli_...`）与 `App Secret`。
+2. **开通权限并发布版本**：在「权限管理」中申请并开通以下应用身份权限，然后创建版本并发布上线：
+   - `im:message:send_as_bot`（必填：以应用机器人身份发送交互式情报卡片）
+   - `im:chat:readonly`（推荐：在控制台点击「一键获取机器人所在群聊」自动列出群名称与 `chat_id`）
+3. **选择推送目标**：
+   - **群聊推送（`chat_id`）**：将应用机器人拉入目标飞书群，在控制台输入 `App ID` 与 `App Secret` 后点击「一键获取机器人所在群聊」即可选中目标群（`oc_...`）。
+   - **个人私聊直推（`email` / `open_id`）**：无需建群，直接选择接收类型为 `email`（填飞书账号邮箱）或 `open_id`（`ou_...`），机器人可直接私聊送达突发快讯与早晚报。
+4. **验证送达**：在控制台保存配置后点击「发送测试卡片」，服务端仅返回掩码后的凭证状态，绝不向浏览器回传明文 `App Secret`。
+
+---
+
+## 2. GitHub Actions 心跳配置（Secrets）
 
 工作流文件位于 [`.github/workflows/cron-heartbeat.yml`](.github/workflows/cron-heartbeat.yml)：
 - 每 5 分钟自动触发一次 `POST /api/cron/tick`。
@@ -25,11 +40,11 @@
 | `CRON_ENDPOINT_URL` | 服务心跳完整地址，例如 `https://<your-service-url>/api/cron/tick` |
 | `CRON_SECRET` | 与控制台内 `Cron Secret` 一致的 Bearer 密钥 |
 
-> **安全红线**：本仓库的 `.gitignore` 已强制排除 `.env*`、`.firebaserc` 与 `firebase-applet-config.json`。切勿将任何项目 ID、飞书 Webhook、密钥或凭证提交至公开 GitHub 仓库。
+> **安全红线**：本仓库的 `.gitignore` 已强制排除 `.env*`、`.firebaserc` 与 `firebase-applet-config.json`。切勿将任何项目 ID、飞书 `App Secret` / Webhook、密钥或凭证提交至公开 GitHub 仓库。
 
 ---
 
-## 2. Antigravity Web `/automation` 零服务器配置
+## 3. Antigravity Web `/automation` 零服务器配置
 
 在 Antigravity Web 中新建定时自动化任务（推荐频率：**每 45 分钟**，以及每日 `07:45`、`19:45` UTC+8 各执行一次），将以下 Prompt 复制并替换其中的 `<SERVICE_URL>` 与 `<WORKER_SECRET>`：
 
@@ -59,11 +74,11 @@
 
 ---
 
-## 3. `agy` CLI 无头模式（Headless Worker）
+## 4. `agy` CLI 无头模式（Headless Worker）
 
 仓库内置官方双模式脚本 [`scripts/agy-headless-worker.mjs`](scripts/agy-headless-worker.mjs) 与严格结构化 Schema [`scripts/curation-schema.json`](scripts/curation-schema.json)。
 
-### 3.1 情报精炼模式（默认）
+### 4.1 情报精炼模式（默认）
 
 ```bash
 export SERVICE_URL="https://<your-service-url>"
@@ -73,7 +88,7 @@ export WORKER_SECRET="<your-worker-secret>"
 node scripts/agy-headless-worker.mjs
 ```
 
-### 3.2 Google Drive 无损冷存同步模式（`--backup`）
+### 4.2 Google Drive 无损冷存同步模式（`--backup`）
 
 ```bash
 # 拉取待冷存日期 -> 校验 SHA-256 -> 通过 gdrive CLI 上传至 GlobalPulse-Archive/YYYY/MM/ -> 回写 ack
@@ -86,7 +101,7 @@ node scripts/agy-headless-worker.mjs --all
 node scripts/agy-headless-worker.mjs --all --dry-run
 ```
 
-### 3.3 推荐 Cron 调度示例（UTC+8）
+### 4.3 推荐 Cron 调度示例（UTC+8）
 
 ```cron
 # 每 45 分钟运行一次 AGY 精炼（静默时段外）
@@ -100,7 +115,7 @@ node scripts/agy-headless-worker.mjs --all --dry-run
 
 ---
 
-## 4. Google Drive 无损冷存目录结构
+## 5. Google Drive 无损冷存目录结构
 
 支持两种冷存通道：**Web 控制台一键同步（Google Identity Services OAuth，`drive.file` 最小权限）** 或 **`agy-headless-worker.mjs --backup`（`gdrive` CLI）**。
 
@@ -119,7 +134,7 @@ GlobalPulse-Archive/
 
 ---
 
-## 5. 本地开发与验证
+## 6. 本地开发与验证
 
 ```bash
 bun install

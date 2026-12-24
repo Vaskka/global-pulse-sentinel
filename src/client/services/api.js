@@ -152,6 +152,12 @@ export const api = {
       body: payload,
     }),
 
+  listFeishuChats: (draftCreds = {}) =>
+    apiRequest('/api/admin/feishu/chats', {
+      method: 'POST',
+      body: draftCreds,
+    }),
+
   runNow: (payload = { forceFetch: true }) =>
     apiRequest('/api/admin/run-now', {
       method: 'POST',

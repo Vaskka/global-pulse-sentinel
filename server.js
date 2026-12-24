@@ -8,12 +8,19 @@ import {
   formatDigestsMarkdown,
 } from './src/server/backup/coldArchiveService.js';
 import { createOrchestrator } from './src/server/jobs/orchestrator.js';
-import { buildTestCard, sendFeishuCard } from './src/server/push/feishuNotifier.js';
+import {
+  buildTestCard,
+  inferReceiveIdType,
+  isFeishuConfigured,
+  listFeishuChats,
+  sendFeishuCard,
+} from './src/server/push/feishuNotifier.js';
 import {
   DOMAINS,
   buildGoogleNewsRssUrl,
 } from './src/server/sources/defaultSources.js';
 import {
+  buildFeishuDeliveryConfig,
   createFirestoreStore,
   readFirebaseAppletConfig,
 } from './src/server/storage/firestoreStore.js';
@@ -23,6 +30,7 @@ import { createAgyBridge } from './src/server/worker/agyBridge.js';
 const DEFAULT_OWNER_EMAIL = process.env.OWNER_EMAIL || 'vaskka.dev@gmail.com';
 const DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const VALID_DOMAINS = new Set(Object.keys(DOMAINS));
+const VALID_RECEIVE_ID_TYPES = new Set(['chat_id', 'open_id', 'user_id', 'union_id', 'email']);
 
 export function timingSafeEqualStrings(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
@@ -59,7 +67,8 @@ function extractBearerToken(req) {
 }
 
 function buildMaskedSecretsResponse(secrets = {}) {
-  const feishuSecret = secrets.feishuSecret || secrets.feishuSigningSecret || '';
+  const delivery = buildFeishuDeliveryConfig(secrets);
+  const feishuSigningSecret = secrets.feishuSigningSecret || secrets.feishuSecret || '';
   const effectiveCron = secrets.cronSecret || process.env.CRON_SECRET || '';
   const effectiveWorker = secrets.workerSecret || process.env.WORKER_SECRET || '';
   const googleClientId =
@@ -68,13 +77,29 @@ function buildMaskedSecretsResponse(secrets = {}) {
     process.env.VITE_GOOGLE_CLIENT_ID ||
     '';
 
+  const feishuWebhookConfigured = Boolean(delivery.webhookUrl);
+  const feishuSigningSecretConfigured = Boolean(feishuSigningSecret);
+  const feishuAppSecretConfigured = Boolean(delivery.appSecret);
+  const feishuConfigured = isFeishuConfigured(secrets);
+  const feishuWebhookMasked = maskWebhookUrl(delivery.webhookUrl);
+
   return {
-    feishuWebhookConfigured: Boolean(secrets.feishuWebhookUrl),
-    feishuSecretConfigured: Boolean(feishuSecret),
+    feishuMode: delivery.mode,
+    feishuDomain: delivery.domain,
+    feishuAppId: delivery.appId,
+    feishuAppSecretConfigured,
+    feishuAppSecretMasked: maskSecret(delivery.appSecret),
+    feishuReceiveIdType: delivery.receiveIdType,
+    feishuReceiveId: delivery.receiveId,
+    feishuConfigured,
+    feishuWebhookConfigured,
+    feishuWebhookMasked,
+    feishuWebhookUrlMasked: feishuWebhookMasked,
+    feishuSigningSecretConfigured,
+    feishuSecretConfigured: feishuSigningSecretConfigured,
+    feishuSecretMasked: maskSecret(feishuSigningSecret),
     cronSecretConfigured: Boolean(effectiveCron),
     workerSecretConfigured: Boolean(effectiveWorker),
-    feishuWebhookUrlMasked: maskWebhookUrl(secrets.feishuWebhookUrl || ''),
-    feishuSecretMasked: maskSecret(feishuSecret),
     cronSecretMasked: maskSecret(effectiveCron),
     workerSecretMasked: maskSecret(effectiveWorker),
     googleClientId,
@@ -145,6 +170,7 @@ export function createApp({
 
   const sendCardImpl = notifier.sendFeishuCard || sendFeishuCard;
   const buildTestCardImpl = notifier.buildTestCard || buildTestCard;
+  const listFeishuChatsImpl = notifier.listFeishuChats || listFeishuChats;
 
   const app = express();
   app.disable('x-powered-by');
@@ -581,11 +607,15 @@ export function createApp({
             Number(s.consecutiveFailures || 0) >= 4)
       ).length;
 
+      const secretsSummary = buildMaskedSecretsResponse(secrets);
+
       res.json({
         ok: true,
         dateKey: todayDateKey,
         timeZone,
         agyHealth,
+        feishuConfigured: isFeishuConfigured(secrets),
+        feishuMode: secretsSummary.feishuMode,
         pendingClustersCount: pendingClusters.length,
         pendingClusters: pendingClusters.length,
         pendingBackupDates,
@@ -602,7 +632,7 @@ export function createApp({
           pendingBackupDatesCount: pendingBackupDates.length,
         },
         settings,
-        secretsSummary: buildMaskedSecretsResponse(secrets),
+        secretsSummary,
         latestRunLog: logs[0] || null,
       });
     })
@@ -928,6 +958,47 @@ export function createApp({
       const body = req.body || {};
       const patch = {};
 
+      if (typeof body.feishuMode === 'string') {
+        const mode = body.feishuMode.trim().toLowerCase();
+        if (mode === 'sdk' || mode === 'webhook') {
+          patch.feishuMode = mode;
+        }
+      }
+
+      if (typeof body.feishuDomain === 'string') {
+        const dom = body.feishuDomain.trim().toLowerCase();
+        if (dom === 'feishu' || dom === 'lark') {
+          patch.feishuDomain = dom;
+        }
+      }
+
+      if (typeof body.feishuAppId === 'string' && body.feishuAppId.trim()) {
+        patch.feishuAppId = body.feishuAppId.trim();
+      } else if (body.clearFeishuAppId === true) {
+        patch.feishuAppId = '';
+      }
+
+      if (typeof body.feishuAppSecret === 'string' && body.feishuAppSecret.trim()) {
+        patch.feishuAppSecret = body.feishuAppSecret.trim();
+      } else if (body.clearFeishuAppSecret === true) {
+        patch.feishuAppSecret = '';
+      }
+
+      if (typeof body.feishuReceiveId === 'string' && body.feishuReceiveId.trim()) {
+        patch.feishuReceiveId = body.feishuReceiveId.trim();
+      } else if (body.clearFeishuReceiveId === true) {
+        patch.feishuReceiveId = '';
+      }
+
+      if (typeof body.feishuReceiveIdType === 'string' && body.feishuReceiveIdType.trim()) {
+        const candidateType = body.feishuReceiveIdType.trim().toLowerCase();
+        if (VALID_RECEIVE_ID_TYPES.has(candidateType)) {
+          patch.feishuReceiveIdType = candidateType;
+        }
+      } else if (patch.feishuReceiveId) {
+        patch.feishuReceiveIdType = inferReceiveIdType(patch.feishuReceiveId);
+      }
+
       if (typeof body.feishuWebhookUrl === 'string' && body.feishuWebhookUrl.trim()) {
         const url = body.feishuWebhookUrl.trim();
         if (!/^https?:\/\//i.test(url)) {
@@ -939,11 +1010,11 @@ export function createApp({
       }
 
       const incomingFeishuSecret =
-        body.feishuSecret !== undefined ? body.feishuSecret : body.feishuSigningSecret;
+        body.feishuSigningSecret !== undefined ? body.feishuSigningSecret : body.feishuSecret;
       if (typeof incomingFeishuSecret === 'string' && incomingFeishuSecret.trim()) {
         patch.feishuSecret = incomingFeishuSecret.trim();
         patch.feishuSigningSecret = incomingFeishuSecret.trim();
-      } else if (body.clearFeishuSecret === true) {
+      } else if (body.clearFeishuSecret === true || body.clearFeishuSigningSecret === true) {
         patch.feishuSecret = '';
         patch.feishuSigningSecret = '';
       }
@@ -1051,38 +1122,156 @@ export function createApp({
   );
 
   app.post(
-    '/api/admin/test-feishu',
+    '/api/admin/feishu/chats',
     asyncRoute(async (req, res) => {
+      const body = req.body || {};
       const secrets = await store.getSecrets();
-      const webhookUrl = String(req.body?.webhookUrl || secrets?.feishuWebhookUrl || '').trim();
-      const secret = String(
-        req.body?.secret ??
-          req.body?.feishuSecret ??
-          secrets?.feishuSecret ??
-          secrets?.feishuSigningSecret ??
-          ''
-      ).trim();
+      const savedDelivery = buildFeishuDeliveryConfig(secrets);
 
-      if (!webhookUrl) {
+      const appId = String(body.appId ?? body.feishuAppId ?? '').trim() || savedDelivery.appId;
+      const appSecret =
+        String(body.appSecret ?? body.feishuAppSecret ?? '').trim() || savedDelivery.appSecret;
+      const rawDomain = String(body.domain ?? body.feishuDomain ?? savedDelivery.domain ?? 'feishu')
+        .trim()
+        .toLowerCase();
+      const domain = rawDomain === 'lark' ? 'lark' : 'feishu';
+      const pageSize = Math.min(100, Math.max(1, Number(body.pageSize || 50)));
+
+      if (!notifier.clientImpl && (!appId || !appSecret)) {
         return res.status(400).json({
           ok: false,
-          error: '尚未配置飞书 Webhook 地址，请先填写并保存后再测试。',
+          chats: [],
+          code: null,
+          error: '缺少飞书 App ID 或 App Secret，请先填写或保存自建应用凭证。',
+        });
+      }
+
+      const result = await listFeishuChatsImpl({
+        appId,
+        appSecret,
+        domain,
+        pageSize,
+        ...(notifier.clientImpl ? { clientImpl: notifier.clientImpl } : {}),
+      });
+
+      if (!result || result.ok === false) {
+        return res.status(502).json({
+          ok: false,
+          chats: [],
+          code: result?.code ?? null,
+          msg: result?.msg || '',
+          error: result?.error || '拉取机器人所在群聊列表失败',
+        });
+      }
+
+      return res.json({
+        ok: true,
+        chats: Array.isArray(result.chats) ? result.chats : [],
+        code: result.code ?? 0,
+        msg: result.msg || 'ok',
+        error: null,
+      });
+    })
+  );
+
+  app.post(
+    '/api/admin/test-feishu',
+    asyncRoute(async (req, res) => {
+      const body = req.body || {};
+      const secrets = await store.getSecrets();
+      const savedDelivery = buildFeishuDeliveryConfig(secrets);
+
+      const draftModeRaw = String(body.mode ?? body.feishuMode ?? '').trim().toLowerCase();
+      const draftDomainRaw = String(body.domain ?? body.feishuDomain ?? '').trim().toLowerCase();
+      const draftAppId = String(body.appId ?? body.feishuAppId ?? '').trim();
+      const draftAppSecret = String(body.appSecret ?? body.feishuAppSecret ?? '').trim();
+      const draftReceiveId = String(body.receiveId ?? body.feishuReceiveId ?? '').trim();
+      const draftReceiveIdType = String(body.receiveIdType ?? body.feishuReceiveIdType ?? '')
+        .trim()
+        .toLowerCase();
+      const draftWebhookUrl = String(body.webhookUrl ?? body.feishuWebhookUrl ?? '').trim();
+      const draftSecret = String(
+        body.secret ?? body.feishuSigningSecret ?? body.feishuSecret ?? ''
+      ).trim();
+
+      const mode =
+        draftModeRaw === 'sdk' || draftModeRaw === 'webhook'
+          ? draftModeRaw
+          : draftWebhookUrl && !draftAppId
+            ? 'webhook'
+            : draftAppId
+              ? 'sdk'
+              : savedDelivery.mode;
+
+      const receiveId = draftReceiveId || savedDelivery.receiveId;
+      const receiveIdType = VALID_RECEIVE_ID_TYPES.has(draftReceiveIdType)
+        ? draftReceiveIdType
+        : draftReceiveId
+          ? inferReceiveIdType(draftReceiveId)
+          : savedDelivery.receiveIdType;
+
+      const deliveryConfig = {
+        mode,
+        domain:
+          draftDomainRaw === 'lark'
+            ? 'lark'
+            : draftDomainRaw === 'feishu'
+              ? 'feishu'
+              : savedDelivery.domain,
+        appId: draftAppId || savedDelivery.appId,
+        appSecret: draftAppSecret || savedDelivery.appSecret,
+        receiveId,
+        receiveIdType,
+        webhookUrl: draftWebhookUrl || savedDelivery.webhookUrl,
+        secret: draftSecret || savedDelivery.secret,
+      };
+
+      const configured =
+        isFeishuConfigured(deliveryConfig) ||
+        (mode === 'sdk' && Boolean(notifier.clientImpl && deliveryConfig.receiveId));
+
+      if (!configured) {
+        return res.status(400).json({
+          ok: false,
+          mode,
+          messageId: null,
+          error:
+            mode === 'webhook'
+              ? '尚未配置飞书 Webhook 地址，请先填写并保存后再测试。'
+              : '飞书官方应用 SDK 配置不完整，请填写 App ID、App Secret 与接收目标 ID（群聊 chat_id / open_id / 邮箱）。',
         });
       }
 
       const card = buildTestCardImpl({
         consoleUrl: resolveRequestOrigin(req) || getConsoleUrl(),
+        mode,
       });
-      const result = await sendCardImpl({ webhookUrl, secret, card });
+
+      const result = await sendCardImpl({
+        ...deliveryConfig,
+        ...(notifier.clientImpl ? { clientImpl: notifier.clientImpl } : {}),
+        card,
+      });
+
       if (result && result.ok === false) {
         return res.status(502).json({
           ok: false,
+          mode: result.mode || mode,
+          messageId: null,
+          code: result.code ?? null,
           error: result.error || '飞书测试卡片发送失败',
           result,
         });
       }
 
-      return res.json({ ok: true, result });
+      return res.json({
+        ok: true,
+        mode: result?.mode || mode,
+        messageId: result?.messageId || null,
+        code: result?.code ?? 0,
+        error: null,
+        result,
+      });
     })
   );
 

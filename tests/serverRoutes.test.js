@@ -400,4 +400,206 @@ describe('server HTTP routes, auth boundaries, secret masking, and cold backup r
     ).text();
     expect(secretsText).not.toContain(rotated.cronSecret);
   });
+
+  describe('Official Feishu SDK admin endpoints (secrets masking, chat discovery, test card)', () => {
+    let sdkStore;
+    let sdkServer;
+    let sdkBaseUrl;
+    let createMessageMock;
+    let listChatsMock;
+    const APP_SECRET = 'lark-ultra-sensitive-app-secret-777888';
+
+    beforeAll(async () => {
+      sdkStore = createMemoryStore();
+      await sdkStore.ensureSeeded();
+
+      createMessageMock = vi.fn().mockResolvedValue({
+        code: 0,
+        msg: 'ok',
+        data: { message_id: 'om_sdk_test_888' },
+      });
+      listChatsMock = vi.fn().mockResolvedValue({
+        code: 0,
+        msg: 'ok',
+        data: {
+          items: [
+            {
+              chat_id: 'oc_group_alpha',
+              name: '全球热点哨兵群',
+              description: '官方 SDK 自动发现群聊',
+              avatar: '',
+              chat_mode: 'group',
+            },
+          ],
+          has_more: false,
+        },
+      });
+
+      const app = createApp({
+        store: sdkStore,
+        notifier: {
+          clientImpl: {
+            im: {
+              v1: {
+                message: { create: createMessageMock },
+                chat: { list: listChatsMock },
+              },
+            },
+          },
+        },
+        verifyIdTokenImpl: async (token) => {
+          if (token === 'owner-ok') {
+            return { uid: 'uid-owner', email: OWNER_EMAIL, email_verified: true };
+          }
+          if (token === 'other-user') {
+            return { uid: 'uid-other', email: 'other@gmail.com', email_verified: true };
+          }
+          throw new Error('Bad token');
+        },
+        ownerEmail: OWNER_EMAIL,
+      });
+
+      sdkServer = http.createServer(app);
+      await new Promise((resolve) => sdkServer.listen(0, '127.0.0.1', resolve));
+      sdkBaseUrl = `http://127.0.0.1:${sdkServer.address().port}`;
+    });
+
+    afterAll(async () => {
+      if (sdkServer) {
+        await new Promise((resolve) => sdkServer.close(resolve));
+      }
+    });
+
+    it('persists SDK credentials via PUT /api/admin/secrets, masks feishuAppSecret in GET, preserves secret on blank update, and reflects feishuConfigured in overview', async () => {
+      const ownerHeaders = {
+        Authorization: 'Bearer owner-ok',
+        'Content-Type': 'application/json',
+      };
+
+      // Save full SDK configuration
+      const putRes = await fetch(`${sdkBaseUrl}/api/admin/secrets`, {
+        method: 'PUT',
+        headers: ownerHeaders,
+        body: JSON.stringify({
+          feishuMode: 'sdk',
+          feishuDomain: 'feishu',
+          feishuAppId: 'cli_a9f0001234',
+          feishuAppSecret: APP_SECRET,
+          feishuReceiveId: 'oc_group_alpha',
+        }),
+      });
+      expect(putRes.status).toBe(200);
+      const putText = await putRes.text();
+      expect(putText).not.toContain(APP_SECRET);
+
+      const putBody = JSON.parse(putText);
+      expect(putBody.feishuMode).toBe('sdk');
+      expect(putBody.feishuDomain).toBe('feishu');
+      expect(putBody.feishuAppId).toBe('cli_a9f0001234');
+      expect(putBody.feishuAppSecretConfigured).toBe(true);
+      expect(putBody.feishuAppSecretMasked).toContain('****');
+      expect(putBody.feishuReceiveId).toBe('oc_group_alpha');
+      expect(putBody.feishuReceiveIdType).toBe('chat_id');
+      expect(putBody.feishuConfigured).toBe(true);
+
+      // Update receiveId with blank feishuAppSecret -> stored secret MUST be preserved
+      const updateRes = await fetch(`${sdkBaseUrl}/api/admin/secrets`, {
+        method: 'PUT',
+        headers: ownerHeaders,
+        body: JSON.stringify({
+          feishuMode: 'sdk',
+          feishuAppId: 'cli_a9f0001234',
+          feishuAppSecret: '',
+          feishuReceiveId: 'ou_direct_owner_01',
+        }),
+      });
+      expect(updateRes.status).toBe(200);
+      const storedAfter = await sdkStore.getSecrets();
+      expect(storedAfter.feishuAppSecret).toBe(APP_SECRET);
+      expect(storedAfter.feishuReceiveId).toBe('ou_direct_owner_01');
+      expect(storedAfter.feishuReceiveIdType).toBe('open_id');
+
+      // GET /api/admin/secrets must NEVER leak plaintext feishuAppSecret
+      const getText = await (
+        await fetch(`${sdkBaseUrl}/api/admin/secrets`, {
+          headers: { Authorization: 'Bearer owner-ok' },
+        })
+      ).text();
+      expect(getText).not.toContain(APP_SECRET);
+      const getBody = JSON.parse(getText);
+      expect(getBody.feishuConfigured).toBe(true);
+      expect(getBody.feishuAppSecretConfigured).toBe(true);
+
+      // GET /api/admin/overview reflects SDK configuration accurately
+      const ovRes = await fetch(`${sdkBaseUrl}/api/admin/overview`, {
+        headers: { Authorization: 'Bearer owner-ok' },
+      });
+      expect(ovRes.status).toBe(200);
+      const ovBody = await ovRes.json();
+      expect(ovBody.feishuConfigured).toBe(true);
+      expect(ovBody.feishuMode).toBe('sdk');
+    });
+
+    it('protects POST /api/admin/feishu/chats with owner auth and returns bot group list', async () => {
+      expect(
+        (await fetch(`${sdkBaseUrl}/api/admin/feishu/chats`, { method: 'POST' })).status
+      ).toBe(401);
+      expect(
+        (
+          await fetch(`${sdkBaseUrl}/api/admin/feishu/chats`, {
+            method: 'POST',
+            headers: { Authorization: 'Bearer other-user', 'Content-Type': 'application/json' },
+            body: JSON.stringify({}),
+          })
+        ).status
+      ).toBe(403);
+
+      const res = await fetch(`${sdkBaseUrl}/api/admin/feishu/chats`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer owner-ok', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ domain: 'feishu' }),
+      });
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.ok).toBe(true);
+      expect(body.chats).toHaveLength(1);
+      expect(body.chats[0]).toMatchObject({
+        chatId: 'oc_group_alpha',
+        name: '全球热点哨兵群',
+      });
+      expect(listChatsMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('sends test card via POST /api/admin/test-feishu in SDK mode (stored credentials and draft email DM override)', async () => {
+      createMessageMock.mockClear();
+      const res = await fetch(`${sdkBaseUrl}/api/admin/test-feishu`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer owner-ok', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'sdk' }),
+      });
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.ok).toBe(true);
+      expect(body.mode).toBe('sdk');
+      expect(body.messageId).toBe('om_sdk_test_888');
+      expect(createMessageMock).toHaveBeenCalledTimes(1);
+      expect(createMessageMock.mock.calls[0][0].params).toEqual({ receive_id_type: 'open_id' });
+      expect(createMessageMock.mock.calls[0][0].data.receive_id).toBe('ou_direct_owner_01');
+      expect(createMessageMock.mock.calls[0][0].data.msg_type).toBe('interactive');
+
+      // Draft override targeting email direct message
+      const dmRes = await fetch(`${sdkBaseUrl}/api/admin/test-feishu`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer owner-ok', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'sdk',
+          receiveId: 'vaskka.dev@gmail.com',
+        }),
+      });
+      expect(dmRes.status).toBe(200);
+      expect(createMessageMock).toHaveBeenCalledTimes(2);
+      expect(createMessageMock.mock.calls[1][0].params).toEqual({ receive_id_type: 'email' });
+      expect(createMessageMock.mock.calls[1][0].data.receive_id).toBe('vaskka.dev@gmail.com');
+    });
+  });
 });
