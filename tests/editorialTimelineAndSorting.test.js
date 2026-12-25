@@ -3,10 +3,12 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import {
   buildDigestEventTimeline,
+  buildLiveFeedTimeline,
   groupDigestsByDate,
   groupEventsByDate,
   sortDigestsChronologically,
   sortEventsByDateAndScore,
+  sortEventsByTimeDesc,
 } from '../src/client/lib/editorialOrder.js';
 import LiveFeed from '../src/client/components/LiveFeed.jsx';
 import DigestArchive from '../src/client/components/DigestArchive.jsx';
@@ -372,4 +374,83 @@ describe('Editorial ordering & dual-level timelines (LiveFeed & DigestArchive)',
       digestHtml.indexOf('较早的昨夜事件')
     );
   });
+
+  it('supports switching LiveFeed into pure reverse-chronological timeline mode (纯时间线模式)', async () => {
+    const sampleEvents = [
+      {
+        id: 'ev-earlier-high-score',
+        domain: 'geopolitics',
+        titleZh: '同日较早发生的高分重磅事件',
+        summaryZh: '高分摘要',
+        importanceScore: 9.5,
+        isBreaking: true,
+        curatedBy: 'agy',
+        publishedAt: '2026-12-25T02:10:00Z', // 10:10 UTC+8
+        dateKey: '2026-12-25',
+      },
+      {
+        id: 'ev-later-low-score',
+        domain: 'tech_ai',
+        titleZh: '同日最新发生的常规技术动态',
+        summaryZh: '常规摘要',
+        importanceScore: 6.2,
+        curatedBy: 'agy',
+        publishedAt: '2026-12-25T06:45:00Z', // 14:45 UTC+8
+        dateKey: '2026-12-25',
+      },
+      {
+        id: 'ev-yesterday-night',
+        domain: 'macro_finance',
+        titleZh: '昨夜宏观利率决议',
+        summaryZh: '昨夜摘要',
+        importanceScore: 9.8,
+        curatedBy: 'agy',
+        publishedAt: '2026-12-24T15:30:00Z', // 23:30 UTC+8 (12-24)
+        dateKey: '2026-12-24',
+      },
+    ];
+
+    const timeSorted = sortEventsByTimeDesc(sampleEvents);
+    expect(timeSorted.map((e) => e.id)).toEqual([
+      'ev-later-low-score',
+      'ev-earlier-high-score',
+      'ev-yesterday-night',
+    ]);
+
+    const timeline = buildLiveFeedTimeline(sampleEvents);
+    expect(timeline[0].timelineHHMM).toBe('14:45');
+    expect(timeline[0].timelineDateKey).toBe('2026-12-25');
+    expect(timeline[2].timelineDateKey).toBe('2026-12-24');
+
+    // Backend sort=timeline query
+    const store = createMemoryStore();
+    await store.upsertEvents(sampleEvents);
+    const apiTimeline = await store.listEvents({ limit: 10, sort: 'timeline' });
+    expect(apiTimeline.map((e) => e.id)).toEqual([
+      'ev-later-low-score',
+      'ev-earlier-high-score',
+      'ev-yesterday-night',
+    ]);
+
+    // Component SSR in timeline mode puts newest low-score event BEFORE older high-score event
+    const timelineHtml = renderToStaticMarkup(
+      createElement(LiveFeed, {
+        events: sampleEvents,
+        sortMode: 'timeline',
+        loading: false,
+        error: '',
+        breakingThreshold: 8.5,
+      })
+    );
+
+    expect(timelineHtml).toContain('纯时间线模式');
+    expect(timelineHtml).toContain('id="feed-pure-timeline"');
+    expect(timelineHtml.indexOf('同日最新发生的常规技术动态')).toBeLessThan(
+      timelineHtml.indexOf('同日较早发生的高分重磅事件')
+    );
+    expect(timelineHtml.indexOf('同日较早发生的高分重磅事件')).toBeLessThan(
+      timelineHtml.indexOf('昨夜宏观利率决议')
+    );
+  });
 });
+

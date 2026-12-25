@@ -6,6 +6,7 @@ import {
   CalendarDays,
   ChevronDown,
   ChevronUp,
+  Clock,
   ExternalLink,
   Newspaper,
   RefreshCw,
@@ -16,9 +17,12 @@ import {
   Star,
 } from 'lucide-react';
 import {
+  buildLiveFeedTimeline,
+  describeDateKey,
   getEventScore,
   groupEventsByDate,
   resolveEventPrimaryIso,
+  toBeijingDateKey,
 } from '../lib/editorialOrder.js';
 
 export const DOMAIN_META = {
@@ -85,11 +89,20 @@ export default function LiveFeed({
   liveSyncActive = false,
   runningCollect = false,
   runningDigest = false,
+  sortMode,
+  defaultSortMode = 'date_score', // 'date_score' | 'timeline'
+  onSortModeChange,
   onToggleStar,
   onRunNow,
   onPushDigestNow,
   onRefresh,
 }) {
+  const [internalSortMode, setInternalSortMode] = useState(
+    defaultSortMode === 'timeline' ? 'timeline' : 'date_score'
+  );
+  const effectiveSortMode =
+    sortMode === 'timeline' || sortMode === 'date_score' ? sortMode : internalSortMode;
+
   const [selectedDomain, setSelectedDomain] = useState('all');
   const [minScore, setMinScore] = useState(0);
   const [breakingOnly, setBreakingOnly] = useState(false);
@@ -98,6 +111,12 @@ export default function LiveFeed({
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedIds, setExpandedIds] = useState(() => new Set());
   const [starringIds, setStarringIds] = useState(() => new Set());
+
+  function handleChangeSortMode(nextMode) {
+    if (nextMode !== 'date_score' && nextMode !== 'timeline') return;
+    setInternalSortMode(nextMode);
+    onSortModeChange?.(nextMode);
+  }
 
   const domainCounts = useMemo(() => {
     const counts = { all: events.length, tech_ai: 0, geopolitics: 0, macro_finance: 0, science: 0 };
@@ -150,10 +169,17 @@ export default function LiveFeed({
     breakingThreshold,
   ]);
 
-  // Primary sort: Beijing calendar date desc -> importance score desc -> timestamp desc
+  // Mode 1: Beijing calendar date desc -> importance score desc -> timestamp desc
   const dailyGroups = useMemo(() => {
     return groupEventsByDate(filteredEvents, { breakingThreshold });
   }, [filteredEvents, breakingThreshold]);
+
+  // Mode 2: Pure reverse-chronological timeline (strictly newest timestamp first)
+  const timelineEvents = useMemo(() => {
+    return buildLiveFeedTimeline(filteredEvents, { breakingThreshold });
+  }, [filteredEvents, breakingThreshold]);
+
+  const todayBeijingKey = useMemo(() => toBeijingDateKey(new Date()), []);
 
   function toggleExpanded(id) {
     setExpandedIds((prev) => {
@@ -176,6 +202,110 @@ export default function LiveFeed({
         return next;
       });
     }
+  }
+
+  function renderTagsAndSources(ev, sources, tags) {
+    const expanded = expandedIds.has(ev.id);
+    return (
+      <>
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {tags.slice(0, 5).map((tag) => (
+              <span
+                key={tag}
+                className="rounded bg-[#F4F1EA] px-2 py-0.5 text-[11px] text-[#475569]"
+              >
+                #{tag}
+              </span>
+            ))}
+          </div>
+
+          {sources.length > 0 && (
+            <button
+              type="button"
+              onClick={() => toggleExpanded(ev.id)}
+              aria-expanded={expanded}
+              className="inline-flex items-center gap-1 text-xs font-medium text-[#334155] hover:text-[#0F172A] transition cursor-pointer"
+            >
+              <span>
+                {expanded ? '收起原始信源' : `展开 ${sources.length} 条权威原始出处`}
+              </span>
+              {expanded ? (
+                <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+            </button>
+          )}
+        </div>
+
+        {expanded && sources.length > 0 && (
+          <div className="mt-3 rounded-lg border border-[#E4E0D8] bg-[#F7F5F0]/80 divide-y divide-[#E4E0D8]">
+            {sources.map((src, idx) => (
+              <div
+                key={`${ev.id}-src-${idx}`}
+                className="px-3.5 py-2.5 flex items-start justify-between gap-3"
+              >
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex items-center gap-2 text-[11px] text-[#64748B]">
+                    <span className="font-semibold text-[#1E293B]">
+                      {src.sourceName || src.name || '原始信源'}
+                    </span>
+                    {src.publishedAt && (
+                      <span className="font-mono-tabular">
+                        {formatBeijingTime(src.publishedAt)}
+                      </span>
+                    )}
+                  </div>
+                  {src.title && (
+                    <p className="text-xs font-medium text-[#0F172A] leading-snug">{src.title}</p>
+                  )}
+                  {src.snippet && (
+                    <p className="text-[11.5px] text-[#475569] leading-relaxed line-clamp-2">
+                      {src.snippet}
+                    </p>
+                  )}
+                </div>
+
+                {src.url && (
+                  <a
+                    href={src.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="shrink-0 inline-flex items-center gap-1 rounded border border-[#D4CFC4] bg-white px-2.5 py-1 text-[11px] font-medium text-[#0F172A] hover:bg-[#F4F1EA] transition"
+                  >
+                    <span>原文</span>
+                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                  </a>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </>
+    );
+  }
+
+  function renderStarButton(ev) {
+    return (
+      <button
+        type="button"
+        disabled={starringIds.has(ev.id)}
+        onClick={() => handleStarClick(ev)}
+        aria-label={ev.starred ? '取消收藏该情报' : '收藏该情报（永久保留）'}
+        title={ev.starred ? '已收藏（永久保留，不参与自动清理）' : '点击收藏'}
+        className={`shrink-0 rounded-lg border p-2 transition cursor-pointer ${
+          ev.starred
+            ? 'border-amber-300 bg-amber-50 text-amber-700'
+            : 'border-[#E4E0D8] bg-white text-[#94A3B8] hover:text-[#0F172A] hover:border-[#CBD5E1]'
+        }`}
+      >
+        <Star
+          className={`h-4 w-4 ${ev.starred ? 'fill-amber-500 text-amber-600' : ''}`}
+          aria-hidden="true"
+        />
+      </button>
+    );
   }
 
   return (
@@ -365,21 +495,54 @@ export default function LiveFeed({
         </div>
       )}
 
-      {/* Stream Meta Header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-[#64748B]">
-        <div className="flex flex-wrap items-center gap-2">
+      {/* Stream Meta Header & Sort Mode Switcher */}
+      <div className="flex flex-wrap items-center justify-between gap-3 px-1 text-xs text-[#64748B]">
+        <div className="flex flex-wrap items-center gap-3">
           <span>
             当前展示 <strong className="font-mono-tabular text-[#0F172A]">{filteredEvents.length}</strong> 条情报
-            {dailyGroups.length > 0 ? (
+            {effectiveSortMode === 'date_score' && dailyGroups.length > 0 ? (
               <>
                 {' '}· 共 <strong className="font-mono-tabular text-[#0F172A]">{dailyGroups.length}</strong> 个日期分组
               </>
             ) : null}
             {events.length !== filteredEvents.length ? `（总库 ${events.length} 条）` : ''}
           </span>
-          <span className="inline-flex items-center rounded border border-[#E4E0D8] bg-[#F4F1EA] px-2 py-0.5 text-[11px] font-medium text-[#475569]">
-            按日期排序 · 同日按分值优先
-          </span>
+
+          <div
+            role="group"
+            aria-label="情报流排序与视图模式"
+            className="inline-flex flex-wrap rounded-lg border border-[#D4CFC4] bg-[#F4F1EA] p-0.5 text-xs"
+          >
+            <button
+              id="btn-feed-mode-date-score"
+              type="button"
+              aria-pressed={effectiveSortMode === 'date_score'}
+              onClick={() => handleChangeSortMode('date_score')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition cursor-pointer ${
+                effectiveSortMode === 'date_score'
+                  ? 'bg-white text-[#0F172A] shadow-xs'
+                  : 'text-[#64748B] hover:text-[#0F172A]'
+              }`}
+            >
+              <CalendarDays className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>按日期排序 · 同日按分值优先</span>
+            </button>
+
+            <button
+              id="btn-feed-mode-timeline"
+              type="button"
+              aria-pressed={effectiveSortMode === 'timeline'}
+              onClick={() => handleChangeSortMode('timeline')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition cursor-pointer ${
+                effectiveSortMode === 'timeline'
+                  ? 'bg-white text-[#0F172A] shadow-xs'
+                  : 'text-[#64748B] hover:text-[#0F172A]'
+              }`}
+            >
+              <Clock className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>纯时间线模式</span>
+            </button>
+          </div>
         </div>
 
         <span className="inline-flex items-center gap-1.5">
@@ -391,13 +554,13 @@ export default function LiveFeed({
         </span>
       </div>
 
-      {/* Editorial Intelligence Stream Grouped by Date & Ranked by Score */}
+      {/* Stream Body */}
       {loading && events.length === 0 ? (
         <div className="editorial-sheet rounded-xl py-16 text-center space-y-2">
           <div className="inline-block h-5 w-5 animate-spin rounded-full border-2 border-[#CBD5E1] border-t-[#0F172A]" />
           <p className="text-xs text-[#64748B]">正在加载实时情报流…</p>
         </div>
-      ) : dailyGroups.length === 0 ? (
+      ) : filteredEvents.length === 0 ? (
         <div className="editorial-sheet rounded-xl py-16 px-6 text-center space-y-3">
           <Newspaper className="h-8 w-8 mx-auto text-[#94A3B8]" aria-hidden="true" />
           <h3 className="text-sm font-semibold text-[#0F172A]">
@@ -409,7 +572,162 @@ export default function LiveFeed({
               : '尝试放宽最低重要度滑块、清除搜索词或切换回「全部领域」查看完整情报。'}
           </p>
         </div>
+      ) : effectiveSortMode === 'timeline' ? (
+        /* Mode 2: Pure Reverse-Chronological Timeline View (只按时间倒排) */
+        <section
+          id="feed-pure-timeline"
+          aria-label="实时情报流纯时间线视图"
+          className="editorial-sheet rounded-xl p-5 sm:p-6"
+        >
+          <ol className="space-y-0">
+            {timelineEvents.map((ev, idx) => {
+              const domain = DOMAIN_META[ev.domain] || DOMAIN_META.tech_ai;
+              const score = getEventScore(ev);
+              const isBreaking = Boolean(ev.isBreaking || score >= breakingThreshold);
+              const sources = Array.isArray(ev.sources) ? ev.sources : [];
+              const tags = Array.isArray(ev.tags) ? ev.tags : [];
+              const isAgy = ev.curatedBy === 'agy';
+              const prevDateKey = idx > 0 ? timelineEvents[idx - 1].timelineDateKey : '';
+              const showDateMarker =
+                Boolean(ev.timelineDateKey) && ev.timelineDateKey !== prevDateKey;
+              const dateDesc = showDateMarker
+                ? describeDateKey(ev.timelineDateKey, todayBeijingKey)
+                : null;
+              const isLast = idx === timelineEvents.length - 1;
+
+              return (
+                <li key={ev.id}>
+                  {showDateMarker && dateDesc && (
+                    <div className="flex items-center gap-2 pb-3 pt-1 first:pt-0">
+                      <span className="hidden sm:inline-block sm:w-24 shrink-0 text-right pr-4 font-mono-tabular text-[11px] font-semibold text-[#475569]">
+                        {dateDesc.relativeLabel || dateDesc.weekdayZh}
+                      </span>
+                      <div className="inline-flex items-center gap-2 rounded-md border border-[#E4E0D8] bg-[#F4F1EA] px-2.5 py-0.5 text-[11px] font-mono-tabular font-semibold text-[#334155]">
+                        <span>{dateDesc.dateKey}</span>
+                        {dateDesc.weekdayZh && <span>{dateDesc.weekdayZh}</span>}
+                        {dateDesc.relativeLabel && (
+                          <span className="sm:hidden text-[#0F172A]">
+                            · {dateDesc.relativeLabel}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex items-stretch">
+                    {/* Desktop Left Timestamp Axis */}
+                    <div className="hidden sm:flex sm:w-24 shrink-0 flex-col items-end pr-4 pt-1">
+                      <span className="font-mono-tabular text-sm font-semibold text-[#0F172A] leading-tight">
+                        {ev.timelineHHMM || '—'}
+                      </span>
+                      <span className="font-mono-tabular text-[10.5px] text-[#64748B]">
+                        {ev.timelineMonthDay ? `${ev.timelineMonthDay} UTC+8` : 'UTC+8'}
+                      </span>
+                    </div>
+
+                    {/* Vertical Timeline Spine + Node + Event Row */}
+                    <div
+                      className={`relative flex-1 min-w-0 pl-5 sm:pl-6 ${
+                        isLast ? 'pb-1' : 'pb-6'
+                      } border-l border-[#D4CFC4]`}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={`absolute -left-[5.5px] top-2 h-2.5 w-2.5 rounded-full ${
+                          isBreaking
+                            ? 'bg-rose-700 ring-4 ring-rose-100'
+                            : idx === 0
+                              ? 'bg-[#0F172A] ring-4 ring-[#EAE6DF]'
+                              : 'border-[1.5px] border-[#0F172A] bg-[#FFFEFC] ring-4 ring-[#FFFEFC]'
+                        }`}
+                      />
+
+                      <div className="flex items-start gap-3.5">
+                        <div className="min-w-0 flex-1 space-y-2">
+                          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                            <span className="sm:hidden font-mono-tabular font-semibold text-[#0F172A]">
+                              {ev.timelineMonthDay && ev.timelineHHMM
+                                ? `${ev.timelineMonthDay} ${ev.timelineHHMM} UTC+8`
+                                : `${formatBeijingTime(ev.timelineIso)} UTC+8`}
+                            </span>
+
+                            <span
+                              title="综合重要度评分（满分 10.0）"
+                              className={`inline-flex items-center rounded-md border px-2 py-0.5 font-mono-tabular text-xs font-semibold ${getScoreStyle(
+                                score,
+                                breakingThreshold
+                              )}`}
+                            >
+                              {score.toFixed(1)}
+                            </span>
+
+                            {isBreaking && (
+                              <span className="inline-flex items-center rounded-md border border-rose-200 bg-rose-50 px-2 py-0.5 font-semibold text-rose-800">
+                                重磅突发
+                              </span>
+                            )}
+
+                            <span
+                              className={`inline-flex items-center rounded-md border px-2 py-0.5 font-medium ${domain.badgeClass}`}
+                            >
+                              {domain.label}
+                            </span>
+
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-medium ${
+                                isAgy
+                                  ? 'bg-[#F0EDE6] text-[#1E293B] border-[#DDD8CE]'
+                                  : 'bg-amber-50/70 text-amber-900 border-amber-200/70'
+                              }`}
+                            >
+                              {isAgy && <Sparkles className="h-3 w-3" aria-hidden="true" />}
+                              <span>{isAgy ? 'AGY 精炼' : '算法兜底'}</span>
+                            </span>
+
+                            {ev.breakingPushed && (
+                              <span className="inline-flex items-center rounded-md bg-emerald-50 border border-emerald-200/70 px-2 py-0.5 font-medium text-emerald-800">
+                                已飞书速报
+                              </span>
+                            )}
+
+                            {ev.deferredToMorning && !ev.breakingPushed && (
+                              <span className="inline-flex items-center rounded-md bg-slate-100 border border-slate-200 px-2 py-0.5 font-medium text-slate-700">
+                                静默待晨报
+                              </span>
+                            )}
+
+                            {ev.coldArchived && (
+                              <span className="inline-flex items-center gap-1 text-[#64748B]">
+                                <Archive className="h-3 w-3" aria-hidden="true" />
+                                <span>已冷存</span>
+                              </span>
+                            )}
+                          </div>
+
+                          <h3 className="font-editorial text-base sm:text-[17px] font-semibold text-[#0F172A] leading-snug">
+                            {ev.titleZh || ev.algoTitle || '未命名情报事件'}
+                          </h3>
+
+                          {(ev.summaryZh || ev.algoSummary) && (
+                            <p className="text-xs sm:text-[13.5px] text-[#334155] leading-relaxed">
+                              {ev.summaryZh || ev.algoSummary}
+                            </p>
+                          )}
+
+                          {renderTagsAndSources(ev, sources, tags)}
+                        </div>
+
+                        {renderStarButton(ev)}
+                      </div>
+                    </div>
+                  </div>
+                </li>
+              );
+            })}
+          </ol>
+        </section>
       ) : (
+        /* Mode 1 (Default): Grouped by Date & Ranked by Score */
         <div className="space-y-5">
           {dailyGroups.map((dayGroup) => (
             <section
@@ -465,7 +783,6 @@ export default function LiveFeed({
                   const isDayTop = rankIdx === 0;
                   const sources = Array.isArray(ev.sources) ? ev.sources : [];
                   const tags = Array.isArray(ev.tags) ? ev.tags : [];
-                  const expanded = expandedIds.has(ev.id);
                   const isAgy = ev.curatedBy === 'agy';
                   const displayIso = resolveEventPrimaryIso(ev);
 
@@ -565,102 +882,10 @@ export default function LiveFeed({
                             </p>
                           )}
 
-                          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              {tags.slice(0, 5).map((tag) => (
-                                <span
-                                  key={tag}
-                                  className="rounded bg-[#F4F1EA] px-2 py-0.5 text-[11px] text-[#475569]"
-                                >
-                                  #{tag}
-                                </span>
-                              ))}
-                            </div>
-
-                            {sources.length > 0 && (
-                              <button
-                                type="button"
-                                onClick={() => toggleExpanded(ev.id)}
-                                aria-expanded={expanded}
-                                className="inline-flex items-center gap-1 text-xs font-medium text-[#334155] hover:text-[#0F172A] transition cursor-pointer"
-                              >
-                                <span>
-                                  {expanded ? '收起原始信源' : `展开 ${sources.length} 条权威原始出处`}
-                                </span>
-                                {expanded ? (
-                                  <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
-                                ) : (
-                                  <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-                                )}
-                              </button>
-                            )}
-                          </div>
-
-                          {expanded && sources.length > 0 && (
-                            <div className="mt-3 rounded-lg border border-[#E4E0D8] bg-[#F7F5F0]/80 divide-y divide-[#E4E0D8]">
-                              {sources.map((src, idx) => (
-                                <div
-                                  key={`${ev.id}-src-${idx}`}
-                                  className="px-3.5 py-2.5 flex items-start justify-between gap-3"
-                                >
-                                  <div className="min-w-0 space-y-0.5">
-                                    <div className="flex items-center gap-2 text-[11px] text-[#64748B]">
-                                      <span className="font-semibold text-[#1E293B]">
-                                        {src.sourceName || src.name || '原始信源'}
-                                      </span>
-                                      {src.publishedAt && (
-                                        <span className="font-mono-tabular">
-                                          {formatBeijingTime(src.publishedAt)}
-                                        </span>
-                                      )}
-                                    </div>
-                                    {src.title && (
-                                      <p className="text-xs font-medium text-[#0F172A] leading-snug">
-                                        {src.title}
-                                      </p>
-                                    )}
-                                    {src.snippet && (
-                                      <p className="text-[11.5px] text-[#475569] leading-relaxed line-clamp-2">
-                                        {src.snippet}
-                                      </p>
-                                    )}
-                                  </div>
-
-                                  {src.url && (
-                                    <a
-                                      href={src.url}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      className="shrink-0 inline-flex items-center gap-1 rounded border border-[#D4CFC4] bg-white px-2.5 py-1 text-[11px] font-medium text-[#0F172A] hover:bg-[#F4F1EA] transition"
-                                    >
-                                      <span>原文</span>
-                                      <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                                    </a>
-                                  )}
-                                </div>
-                              ))}
-                            </div>
-                          )}
+                          {renderTagsAndSources(ev, sources, tags)}
                         </div>
 
-                        {/* Star Toggle */}
-                        <button
-                          type="button"
-                          disabled={starringIds.has(ev.id)}
-                          onClick={() => handleStarClick(ev)}
-                          aria-label={ev.starred ? '取消收藏该情报' : '收藏该情报（永久保留）'}
-                          title={ev.starred ? '已收藏（永久保留，不参与自动清理）' : '点击收藏'}
-                          className={`shrink-0 rounded-lg border p-2 transition cursor-pointer ${
-                            ev.starred
-                              ? 'border-amber-300 bg-amber-50 text-amber-700'
-                              : 'border-[#E4E0D8] bg-white text-[#94A3B8] hover:text-[#0F172A] hover:border-[#CBD5E1]'
-                          }`}
-                        >
-                          <Star
-                            className={`h-4 w-4 ${ev.starred ? 'fill-amber-500 text-amber-600' : ''}`}
-                            aria-hidden="true"
-                          />
-                        </button>
+                        {renderStarButton(ev)}
                       </div>
                     </li>
                   );

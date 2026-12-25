@@ -65,6 +65,7 @@ export default function App() {
 
   // Navigation & SetupWizard visibility
   const [activeTab, setActiveTab] = useState('feed');
+  const [feedSortMode, setFeedSortMode] = useState('date_score');
   const [setupOpen, setSetupOpen] = useState(false);
   const userToggledSetupRef = useRef(false);
 
@@ -650,6 +651,8 @@ export default function App() {
             liveSyncActive={liveEventsReady}
             runningCollect={runningCollect}
             runningDigest={runningDigest}
+            sortMode={feedSortMode}
+            onSortModeChange={setFeedSortMode}
             onToggleStar={handleToggleStar}
             onRunNow={handleRunNow}
             onPushDigestNow={handlePushDigestNow}

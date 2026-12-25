@@ -273,6 +273,76 @@ export function sortEventsByDateAndScore(events = [], options = {}) {
 }
 
 /**
+ * Comparator for LiveFeed "纯时间线模式" (pure reverse-chronological order):
+ *   1. Occurrence timestamp (`publishedAt` -> `sources[].publishedAt` -> `createdAt`) descending
+ *   2. Importance Score descending (only on identical millisecond timestamp)
+ *   3. Breaking flag descending
+ *   4. Deterministic `id` tie-breaker
+ */
+export function compareEventsByTimeDesc(a, b, { breakingThreshold = 8.5 } = {}) {
+  const timeDiff = resolveEventTimestampMs(b) - resolveEventTimestampMs(a);
+  if (timeDiff !== 0) {
+    return timeDiff;
+  }
+
+  const scoreA = getEventScore(a);
+  const scoreB = getEventScore(b);
+  if (scoreB !== scoreA) {
+    return scoreB - scoreA;
+  }
+
+  const breakingA = Number(Boolean(a?.isBreaking || scoreA >= breakingThreshold));
+  const breakingB = Number(Boolean(b?.isBreaking || scoreB >= breakingThreshold));
+  if (breakingB !== breakingA) {
+    return breakingB - breakingA;
+  }
+
+  return String(a?.id || '').localeCompare(String(b?.id || ''));
+}
+
+/**
+ * Return a new array of events sorted strictly by timestamp descending (pure timeline order).
+ * @param {Array<object>} events
+ * @param {{ breakingThreshold?: number }} [options]
+ * @returns {Array<object>}
+ */
+export function sortEventsByTimeDesc(events = [], options = {}) {
+  if (!Array.isArray(events) || events.length === 0) return [];
+  return [...events].sort((a, b) => compareEventsByTimeDesc(a, b, options));
+}
+
+/**
+ * Build an enriched reverse-chronological timeline array for LiveFeed "纯时间线模式",
+ * attaching pre-parsed Beijing clock (`HH:mm`), `MM/DD`, and `YYYY-MM-DD` date milestone fields.
+ * @param {Array<object>} events
+ * @param {{ breakingThreshold?: number, timeZone?: string }} [options]
+ * @returns {Array<object>}
+ */
+export function buildLiveFeedTimeline(
+  events = [],
+  {
+    breakingThreshold = 8.5,
+    timeZone = DEFAULT_EDITORIAL_TIME_ZONE,
+  } = {}
+) {
+  const sorted = sortEventsByTimeDesc(events, { breakingThreshold });
+  if (sorted.length === 0) return [];
+
+  return sorted.map((ev) => {
+    const displayIso = resolveEventPrimaryIso(ev);
+    const parts = displayIso ? getBeijingParts(displayIso, timeZone) : null;
+    return {
+      ...ev,
+      timelineIso: displayIso,
+      timelineMs: resolveEventTimestampMs(ev),
+      timelineDateKey: parts?.dateKey || resolveEventDateKey(ev, timeZone),
+      timelineMonthDay: parts?.monthDay || '',
+      timelineHHMM: parts?.hhmm || '',
+    };
+  });
+}
+
+/**
  * Sort events by Date descending, then Score descending, and partition into daily sections
  * so the #1 highest-priority event of each day is immediately visible at the top of its day group.
  * @param {Array<object>} events

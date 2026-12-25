@@ -561,7 +561,17 @@ function filterAndSortEvents(events, filters = {}) {
       if (scoreDiff !== 0) return scoreDiff;
       return toMs(b.createdAt) - toMs(a.createdAt);
     });
-  } else if (filters.sort === 'time' || filters.sort === 'createdAt') {
+  } else if (filters.sort === 'timeline' || filters.sort === 'time' || filters.sort === 'publishedAt') {
+    list.sort((a, b) => {
+      const timeA = toMs(a.publishedAt) || toMs(a.createdAt);
+      const timeB = toMs(b.publishedAt) || toMs(b.createdAt);
+      if (timeB !== timeA) return timeB - timeA;
+      return (
+        Number(b.importanceScore ?? b.algoScore ?? 0) -
+        Number(a.importanceScore ?? a.algoScore ?? 0)
+      );
+    });
+  } else if (filters.sort === 'createdAt') {
     list.sort((a, b) => {
       const timeDiff = toMs(b.createdAt) - toMs(a.createdAt);
       if (timeDiff !== 0) return timeDiff;
