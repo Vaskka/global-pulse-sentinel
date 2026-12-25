@@ -28,6 +28,9 @@ const DOMAIN_ORDER = ['tech_ai', 'geopolitics', 'macro_finance', 'science'];
 const LOCK_ID = 'scheduler_lock';
 const LOCK_TTL_MS = 4 * 60 * 1000;
 const PURGE_CAP_PER_TICK = 200;
+export const DIGEST_WINDOW_MINUTES = 120;
+const DIGEST_LOCK_ID = 'digest_dispatch_lock';
+const DIGEST_LOCK_TTL_MS = 90 * 1000;
 
 function toMs(value) {
   if (!value) return 0;
@@ -502,7 +505,150 @@ export function createOrchestrator({
     };
   }
 
-  async function runTick({ now = new Date(), forceFetch = false, trigger = 'cron' } = {}) {
+  async function dispatchDueDigestIfReady({ now = new Date(), forceIgnoreWait = false } = {}) {
+    const nowDate = now instanceof Date ? now : new Date(now);
+    const nowIso = nowDate.toISOString();
+
+    await store.ensureSeeded();
+    const settings = await store.getSettings();
+    const timeZone = settings.timeZone || 'Asia/Shanghai';
+    const morningTime = settings.morningTime || '08:00';
+    const eveningTime = settings.eveningTime || '20:00';
+
+    const activeSlot = getActiveDigestSlot(nowDate, {
+      timeZone,
+      morningTime,
+      eveningTime,
+      windowMinutes: DIGEST_WINDOW_MINUTES,
+    });
+
+    if (!activeSlot) {
+      return { dispatched: false, reason: 'outside_window', periodKey: null };
+    }
+
+    const existingFast = await store.getDigestByPeriodKey(activeSlot.periodKey);
+    if (existingFast) {
+      return {
+        dispatched: false,
+        reason: 'already_sent',
+        periodKey: activeSlot.periodKey,
+      };
+    }
+
+    const lock = await store.acquireLock(DIGEST_LOCK_ID, DIGEST_LOCK_TTL_MS, nowDate);
+    if (!lock.acquired) {
+      return {
+        dispatched: false,
+        reason: 'lock_held',
+        periodKey: activeSlot.periodKey,
+      };
+    }
+
+    try {
+      const existingLocked = await store.getDigestByPeriodKey(activeSlot.periodKey);
+      if (existingLocked) {
+        return {
+          dispatched: false,
+          reason: 'already_sent',
+          periodKey: activeSlot.periodKey,
+        };
+      }
+
+      if (typeof bridge.reclaimExpiredLeases === 'function') {
+        await bridge.reclaimExpiredLeases(nowDate);
+      }
+
+      const [agyHealth, remainingPending] = await Promise.all([
+        store.getAgyHealth(),
+        store.getPendingClusters({ status: 'pending', limit: 100 }),
+      ]);
+
+      const zoned = getZonedParts(nowDate, timeZone);
+      const slotStartMin = parseHHMM(
+        activeSlot.slot === 'morning' ? morningTime : eveningTime,
+        activeSlot.slot === 'morning' ? 480 : 1200
+      );
+      const minutesSinceSlotStart = (zoned.minutesOfDay - slotStartMin + 1440) % 1440;
+
+      const shouldWaitForAgy =
+        !forceIgnoreWait &&
+        remainingPending.length > 0 &&
+        minutesSinceSlotStart < 5 &&
+        agyHealth.status === 'healthy';
+
+      if (shouldWaitForAgy) {
+        return {
+          dispatched: false,
+          reason: 'waiting_for_agy',
+          periodKey: activeSlot.periodKey,
+        };
+      }
+
+      let fallbackPromotedCount = 0;
+      if (!forceIgnoreWait && remainingPending.length > 0) {
+        const promoted = await bridge.promotePendingToAlgoFallback({
+          clusters: remainingPending,
+          now: nowDate,
+          reason: 'digest_fallback_deadline',
+        });
+        fallbackPromotedCount = promoted.promotedCount || 0;
+      }
+
+      const sources = await store.getSources();
+      const digestRes = await assembleAndSendDigest({
+        slot: activeSlot.slot,
+        dateKey: activeSlot.dateKey,
+        periodKey: activeSlot.periodKey,
+        now: nowDate,
+        settings,
+        sources,
+        agyHealth,
+      });
+
+      await store.addRunLog({
+        type: 'digest_auto',
+        status: digestRes.errors.length > 0 ? 'warning' : 'ok',
+        message: `自动触发${activeSlot.slot === 'morning' ? '早报' : '晚报'}（${activeSlot.periodKey}），精选中文 ${digestRes.digest.totalEvents} 条（窗口总计 ${digestRes.digest.totalAvailableEvents ?? digestRes.digest.totalEvents} 条），推送卡片 ${digestRes.cardsCount} 张`,
+        details: {
+          periodKey: activeSlot.periodKey,
+          slot: activeSlot.slot,
+          forceIgnoreWait: Boolean(forceIgnoreWait),
+          totalEvents: digestRes.digest.totalEvents,
+          totalAvailableEvents:
+            digestRes.digest.totalAvailableEvents ?? digestRes.digest.totalEvents,
+          cardsCount: digestRes.cardsCount,
+          feishuPushed: digestRes.feishuPushed,
+          overnightConsumed: digestRes.overnightConsumed,
+          fallbackPromotedCount,
+          errors: digestRes.errors,
+        },
+        createdAt: nowIso,
+      });
+
+      return {
+        dispatched: true,
+        reason: 'dispatched',
+        periodKey: activeSlot.periodKey,
+        slot: activeSlot.slot,
+        digest: digestRes.digest,
+        cardsCount: digestRes.cardsCount,
+        feishuPushed: digestRes.feishuPushed,
+        overnightConsumed: digestRes.overnightConsumed,
+        fallbackPromotedCount,
+        errors: digestRes.errors,
+      };
+    } finally {
+      await store.releaseLock(DIGEST_LOCK_ID, lock.token);
+    }
+  }
+
+  async function runTick({
+    now = new Date(),
+    forceFetch = false,
+    trigger = 'cron',
+    skipDigest = false,
+    skipWatchdog = false,
+  } = {}) {
     const startedMs = Date.now();
     const nowDate = now instanceof Date ? now : new Date(now);
     const nowMs = nowDate.getTime();
@@ -697,13 +843,13 @@ export function createOrchestrator({
         await store.saveDedupIndex(processed.updatedDedupIndex);
       }
 
-      // Step 4: AGY Watchdog & Quota-Exhausted Alerting (strictly skipped during quiet hours!)
+      // Step 4: AGY Watchdog & Quota-Exhausted Alerting (skipped during quiet hours & live worker_catchup)
       let agyHealth = await store.getAgyHealth();
       const activeSlot = getActiveDigestSlot(nowDate, {
         timeZone,
         morningTime: settings.morningTime || '08:00',
         eveningTime: settings.eveningTime || '20:00',
-        windowMinutes: 45,
+        windowMinutes: DIGEST_WINDOW_MINUTES,
       });
       const existingSlotDigest = activeSlot
         ? await store.getDigestByPeriodKey(activeSlot.periodKey)
@@ -717,9 +863,10 @@ export function createOrchestrator({
           )
         : null;
       const minutesSinceSlotStart =
-        activeSlot && slotStartMin !== null ? zoned.minutesOfDay - slotStartMin : -1;
+        activeSlot && slotStartMin !== null ? (zoned.minutesOfDay - slotStartMin + 1440) % 1440 : -1;
 
-      if (!quiet) {
+      const shouldSkipWatchdog = Boolean(skipWatchdog || trigger === 'worker_catchup');
+      if (!quiet && !shouldSkipWatchdog) {
         const pendingClusters = await store.getPendingClusters({ status: 'pending', limit: 100 });
         if (pendingClusters.length > 0) {
           const breakingDelayMs =
@@ -826,48 +973,28 @@ export function createOrchestrator({
         }
       }
 
-      // Step 6: Morning / Evening Digest Dispatch (08:00 / 20:00 UTC+8, idempotent per periodKey)
-      if (activeSlot && !existingSlotDigest) {
-        const remainingPending = await store.getPendingClusters({ status: 'pending', limit: 100 });
-        const shouldWaitForAgy =
-          remainingPending.length > 0 &&
-          minutesSinceSlotStart < 5 &&
-          agyHealth.status === 'healthy';
-
-        if (!shouldWaitForAgy) {
-          if (remainingPending.length > 0) {
-            const promoted = await bridge.promotePendingToAlgoFallback({
-              clusters: remainingPending,
-              now: nowDate,
-              reason: 'digest_fallback_deadline',
-            });
-            summary.fallbackPromotedCount += promoted.promotedCount;
-          }
-
-          const updatedSources = await store.getSources();
-          const digestRes = await assembleAndSendDigest({
-            slot: activeSlot.slot,
-            dateKey: activeSlot.dateKey,
-            periodKey: activeSlot.periodKey,
-            now: nowDate,
-            settings,
-            sources: updatedSources,
-            agyHealth,
-          });
+      // Step 6: Morning / Evening Digest Dispatch (08:00-10:00 / 20:00-22:00 UTC+8, single atomic path)
+      if (!skipDigest) {
+        const digestAuto = await dispatchDueDigestIfReady({
+          now: nowDate,
+          forceIgnoreWait: false,
+        });
+        if (digestAuto.fallbackPromotedCount) {
+          summary.fallbackPromotedCount += digestAuto.fallbackPromotedCount;
+        }
+        if (digestAuto.dispatched) {
           summary.digestDispatched = true;
-          summary.digestPeriodKey = activeSlot.periodKey;
-          if (digestRes.errors?.length) {
-            for (const errMsg of digestRes.errors) {
-              errors.push(`Digest push warning: ${errMsg}`);
-            }
+          summary.digestPeriodKey = digestAuto.periodKey;
+          for (const errMsg of digestAuto.errors || []) {
+            errors.push(`Digest push warning: ${errMsg}`);
           }
         }
       }
 
-      // Step 7: Daily Off-Peak Safe Cold-Backup-Gated Retention Purge (03:00-04:00 UTC+8)
+      // Step 7: Daily Off-Peak Safe Cold-Backup-Gated Retention Purge (03:00-05:59 UTC+8, once per dateKey)
       const shouldRunPurge =
         agyHealth.lastPurgeDateKey !== zoned.dateKey &&
-        (zoned.hour === 3 || trigger === 'purge');
+        ((zoned.hour >= 3 && zoned.hour <= 5) || trigger === 'purge');
 
       if (shouldRunPurge) {
         const [allRawBatches, allEvents] = await Promise.all([
@@ -901,14 +1028,23 @@ export function createOrchestrator({
         }
       }
 
+      // Record tick completion timestamp for worker stale-tick catch-up detection
+      await store.saveAgyHealth({ lastTickAt: nowIso });
+
       // Step 8: Append summary to run_logs
       const durationMs = Date.now() - startedMs;
       const dedupNote =
         summary.absorbedIntoCuratedCount > 0 || summary.mergedIntoPendingCount > 0
           ? ` / 吸收至已精炼 ${summary.absorbedIntoCuratedCount} / 跨轮合并 ${summary.mergedIntoPendingCount}`
           : '';
+      const logType =
+        trigger === 'manual'
+          ? 'manual_tick'
+          : trigger === 'worker_catchup'
+            ? 'worker_catchup'
+            : 'cron_tick';
       await store.addRunLog({
-        type: trigger === 'manual' ? 'manual_tick' : 'cron_tick',
+        type: logType,
         status: errors.length > 0 ? 'warning' : 'ok',
         message: `采集 ${summary.fetchedItems} 条（新增无损 ${summary.uniqueRawItems} 条 / 新入队 ${summary.clustersCreated} 组${dedupNote}），突发直推 ${summary.breakingPushedCount}，延后 ${summary.breakingDeferredCount}${summary.digestDispatched ? `，已发简报 ${summary.digestPeriodKey}` : ''}`,
         details: {
@@ -935,7 +1071,12 @@ export function createOrchestrator({
       const errMsg = err?.message || String(err);
       try {
         await store.addRunLog({
-          type: trigger === 'manual' ? 'manual_tick' : 'cron_tick',
+          type:
+            trigger === 'manual'
+              ? 'manual_tick'
+              : trigger === 'worker_catchup'
+                ? 'worker_catchup'
+                : 'cron_tick',
           status: 'error',
           message: `调度执行异常：${errMsg}`,
           details: { ...summary, durationMs, errors: [...errors, errMsg] },
@@ -952,6 +1093,7 @@ export function createOrchestrator({
 
   return {
     runTick,
+    dispatchDueDigestIfReady,
     pushDigestNow,
     repushDigest,
     agyBridge: bridge,

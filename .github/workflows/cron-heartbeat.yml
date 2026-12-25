@@ -2,8 +2,10 @@ name: Global Pulse Sentinel Cron Heartbeat
 
 on:
   schedule:
-    # 5-minute 7x24 heartbeat driving ingestion, breaking alerts, digests, watchdog, and safe retention purge
-    - cron: '*/5 * * * *'
+    # Gentle 15-minute 7x24 heartbeat (higher GitHub Actions free-tier scheduling reliability than */5)
+    - cron: '*/15 * * * *'
+    # Dedicated digest reinforcement slots at UTC 00:05 & 12:05 (Beijing 08:05 & 20:05)
+    - cron: '5 0,12 * * *'
     # Monthly keepalive on the 1st of every month (00:00 UTC) so GitHub Actions never auto-disables after 60 days of repo inactivity
     - cron: '0 0 1 * *'
   workflow_dispatch:
@@ -13,8 +15,8 @@ permissions:
 
 jobs:
   heartbeat:
-    name: Trigger 5-Minute Intelligence Tick
-    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '*/5 * * * *'
+    name: Trigger 15-Minute & Digest-Slot Intelligence Tick
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '*/15 * * * *' || github.event.schedule == '5 0,12 * * *'
     runs-on: ubuntu-latest
     timeout-minutes: 4
     concurrency:

@@ -130,6 +130,7 @@ function createDefaultAgyHealth() {
   return {
     id: 'agy_worker_health',
     status: 'healthy',
+    lastTickAt: null,
     lastHeartbeatAt: null,
     lastSuccessAt: null,
     lastErrorAt: null,

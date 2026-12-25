@@ -27,11 +27,12 @@
 
 ---
 
-## 2. GitHub Actions 心跳配置（Secrets）
+## 2. GitHub Actions 心跳配置（双冗余调度与 Secrets）
 
-工作流文件位于 [`.github/workflows/cron-heartbeat.yml`](.github/workflows/cron-heartbeat.yml)：
-- 每 5 分钟自动触发一次 `POST /api/cron/tick`。
-- 每月 1 日 `00:00 UTC` 自动执行 `monthly-keepalive`，调用 GitHub REST API 刷新工作流启用状态，防止仓库 60 天无提交导致定时任务被自动禁用。
+工作流文件位于 [`.github/workflows/cron-heartbeat.yml`](.github/workflows/cron-heartbeat.yml)，并与每小时运行的 AGY 自动化任务构成**双层冗余调度**：
+- **GitHub Actions 温和心跳 + 早晚报加固**：采用 `*/15 * * * *`（每 15 分钟一次，避免免费版高频 `*/5` 调度限流）与 `5 0,12 * * *`（东八区 `08:05` / `20:05` 早晚报专项加固槽位）自动触发 `POST /api/cron/tick`。
+- **AGY 端自动补采 + 精炼即发**：即便 GitHub Actions 发生延迟，每小时 AGY 任务调用 `/api/worker/pending-batches` 时若距上次采集超过 15 分钟会自动执行补采（`worker_catchup`）；处于早晚报 120 分钟捕获窗口内时，AGY 提交精炼结果（`/api/worker/submit-results`）后立即以分布式原子锁触发简报推送，彻底杜绝漏发或重复推送。
+- **防 60 天自动禁用保活**：每月 1 日 `00:00 UTC` 自动执行 `monthly-keepalive`，调用 GitHub REST API 刷新工作流启用状态。
 
 在 GitHub 仓库 **Settings → Secrets and variables → Actions** 中添加以下两个 Repository Secrets（可从 Web 控制台顶部引导栏直接复制）：
 

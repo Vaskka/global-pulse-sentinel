@@ -602,4 +602,118 @@ describe('server HTTP routes, auth boundaries, secret masking, and cold backup r
       expect(createMessageMock.mock.calls[1][0].data.receive_id).toBe('vaskka.dev@gmail.com');
     });
   });
+
+  describe('Dual-redundancy stale-cron catch-up on GET /api/worker/pending-batches', () => {
+    let catchupStore;
+    let catchupServer;
+    let catchupBaseUrl;
+    let fetchSpy;
+    const CATCHUP_WORKER_TOKEN = 'catchup-worker-secret-token-777';
+
+    beforeAll(async () => {
+      catchupStore = createMemoryStore();
+      await catchupStore.ensureSeeded();
+      await catchupStore.saveSecrets({
+        workerSecret: CATCHUP_WORKER_TOKEN,
+        feishuMode: 'webhook',
+        feishuWebhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/mock-catchup',
+      });
+
+      fetchSpy = vi.fn(async (_sources, { now }) => ({
+        items: [
+          {
+            rawId: `catchup-item-${now.getTime()}`,
+            sourceId: 'openai_blog',
+            sourceName: 'OpenAI Blog',
+            domain: 'tech_ai',
+            title: 'OpenAI unveils next-generation frontier reasoning model architecture',
+            url: `https://openai.com/news/catchup-${now.getTime()}`,
+            snippet: 'Major frontier AI architecture release caught by worker catch-up.',
+            publishedAt: now.toISOString(),
+            authorityWeight: 0.98,
+          },
+        ],
+        sourceUpdates: [],
+        stats: { due: 1, fetched: 1, failed: 0 },
+      }));
+
+      const notifier = { sendFeishuCard: vi.fn(async () => ({ ok: true, code: 0 })) };
+      const agyBridge = createAgyBridge({ store: catchupStore, notifier });
+      const orchestrator = createOrchestrator({
+        store: catchupStore,
+        fetchDueSourcesImpl: fetchSpy,
+        notifier,
+        agyBridge,
+      });
+
+      const app = createApp({
+        store: catchupStore,
+        orchestrator,
+        agyBridge,
+        verifyIdTokenImpl: async () => ({ uid: 'u1', email: OWNER_EMAIL, email_verified: true }),
+        ownerEmail: OWNER_EMAIL,
+      });
+
+      catchupServer = http.createServer(app);
+      await new Promise((resolve) => catchupServer.listen(0, '127.0.0.1', resolve));
+      catchupBaseUrl = `http://127.0.0.1:${catchupServer.address().port}`;
+    });
+
+    afterAll(async () => {
+      if (catchupServer) {
+        await new Promise((resolve) => catchupServer.close(resolve));
+      }
+    });
+
+    it('skips catch-up on ?dryRun=1, triggers worker_catchup when lastTickAt is unset or >15m stale, and skips when lastTickAt is fresh (<15m)', async () => {
+      const t0 = new Date('2026-12-25T10:00:00+08:00');
+
+      // 1. ?dryRun=1 must NOT trigger catch-up ingestion
+      const dryRes = await fetch(
+        `${catchupBaseUrl}/api/worker/pending-batches?dryRun=1&now=${encodeURIComponent(t0.toISOString())}`,
+        { headers: { Authorization: `Bearer ${CATCHUP_WORKER_TOKEN}` } }
+      );
+      expect(dryRes.status).toBe(200);
+      const dryBody = await dryRes.json();
+      expect(dryBody.catchupTriggered).toBe(false);
+      expect(fetchSpy).toHaveBeenCalledTimes(0);
+
+      // 2. Normal call with unset lastTickAt triggers worker_catchup BEFORE claiming clusters
+      const firstRes = await fetch(
+        `${catchupBaseUrl}/api/worker/pending-batches?now=${encodeURIComponent(t0.toISOString())}`,
+        { headers: { Authorization: `Bearer ${CATCHUP_WORKER_TOKEN}` } }
+      );
+      expect(firstRes.status).toBe(200);
+      const firstBody = await firstRes.json();
+      expect(firstBody.catchupTriggered).toBe(true);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(firstBody.clusters).toHaveLength(1);
+      expect(firstBody.shouldRunLlm).toBe(true);
+
+      const healthAfterCatchup = await catchupStore.getAgyHealth();
+      expect(healthAfterCatchup.lastTickAt).toBe(t0.toISOString());
+
+      // 3. Call 5 minutes later (fresh lastTickAt < 15m) must NOT re-run catch-up ingestion
+      const t5m = new Date(t0.getTime() + 5 * 60_000);
+      const freshRes = await fetch(
+        `${catchupBaseUrl}/api/worker/pending-batches?now=${encodeURIComponent(t5m.toISOString())}`,
+        { headers: { Authorization: `Bearer ${CATCHUP_WORKER_TOKEN}` } }
+      );
+      expect(freshRes.status).toBe(200);
+      const freshBody = await freshRes.json();
+      expect(freshBody.catchupTriggered).toBe(false);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+      // 4. Call 20 minutes later (stale lastTickAt >= 15m) triggers worker_catchup again
+      const t20m = new Date(t0.getTime() + 20 * 60_000);
+      const staleRes = await fetch(
+        `${catchupBaseUrl}/api/worker/pending-batches?now=${encodeURIComponent(t20m.toISOString())}`,
+        { headers: { Authorization: `Bearer ${CATCHUP_WORKER_TOKEN}` } }
+      );
+      expect(staleRes.status).toBe(200);
+      const staleBody = await staleRes.json();
+      expect(staleBody.catchupTriggered).toBe(true);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    });
+  });
 });

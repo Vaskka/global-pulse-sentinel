@@ -1209,4 +1209,216 @@ describe('orchestrator & AGY bridge end-to-end 7x24 lifecycle', () => {
       expect(cardJson).toContain('等待 AGY 中文精炼');
     });
   });
+
+  describe('Dual-redundancy instant digest dispatch & 120-minute window idempotency (#91)', () => {
+    it('dispatches morning digest immediately on 08:02 AGY submit-results using fresh overview, and blocks duplicate sends on 08:30 cron & 09:02 AGY submit', async () => {
+      const t0801 = new Date('2026-12-25T00:01:00Z'); // 08:01 UTC+8
+      const t0802 = new Date('2026-12-25T00:02:00Z'); // 08:02 UTC+8
+      const t0830 = new Date('2026-12-25T00:30:00Z'); // 08:30 UTC+8
+      const t0902 = new Date('2026-12-25T01:02:00Z'); // 09:02 UTC+8
+
+      let fetchCalls = 0;
+      const h = await startHarness({
+        fetchDueSourcesImpl: async (_sources, { now }) => {
+          fetchCalls += 1;
+          if (fetchCalls === 1) {
+            return {
+              items: [
+                {
+                  rawId: 'xmas-fed-1',
+                  sourceId: 'reuters_world',
+                  sourceName: 'Reuters',
+                  domain: 'macro_finance',
+                  title: 'Major central banks maintain stable year-end dollar liquidity operations',
+                  url: 'https://reuters.com/markets/central-banks-liquidity-2026-12-25',
+                  snippet: 'Central banks across Asia and Europe report smooth year-end funding markets.',
+                  publishedAt: now.toISOString(),
+                  authorityWeight: 0.95,
+                },
+              ],
+              sourceUpdates: [],
+              stats: { due: 1, fetched: 1, failed: 0 },
+            };
+          }
+          return { items: [], sourceUpdates: [], stats: { due: 0, fetched: 0, failed: 0 } };
+        },
+      });
+      activeHarnesses.push(h);
+
+      // 1. At 08:01 UTC+8 (stale lastTickAt), AGY polls GET /api/worker/pending-batches:
+      //    catch-up runs with skipDigest: true (NO premature digest before AGY curates!), returns cluster + needsDigestOverview: true
+      const batchRes = await fetch(
+        `${h.baseUrl}/api/worker/pending-batches?now=${encodeURIComponent(t0801.toISOString())}`,
+        { headers: { Authorization: 'Bearer test-worker-token-beta' } }
+      );
+      expect(batchRes.status).toBe(200);
+      const batchBody = await batchRes.json();
+      expect(batchBody.catchupTriggered).toBe(true);
+      expect(batchBody.digestDispatched).toBe(false);
+      expect(batchBody.shouldRunLlm).toBe(true);
+      expect(batchBody.needsDigestOverview).toBe(true);
+      expect(batchBody.targetPeriodKey).toBe('2026-12-25-morning');
+      expect(batchBody.clusters).toHaveLength(1);
+      // Zero indigo morning digests sent yet!
+      expect(h.sentCards.filter((c) => c.card?.header?.template === 'indigo')).toHaveLength(0);
+
+      // 2. At 08:02 UTC+8, AGY posts Chinese curated event + digestOverviewZh -> morning digest fires IMMEDIATELY!
+      const freshOverview =
+        '• 全球主要央行年末美元流动性保持平稳\n• 欧亚资金市场跨年利率未现剧烈波动\n• 市场关注新年首月政策指引';
+      const submitRes = await fetch(`${h.baseUrl}/api/worker/submit-results`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer test-worker-token-beta',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          now: t0802.toISOString(),
+          batchId: batchBody.batchId,
+          targetDigestSlot: batchBody.targetDigestSlot,
+          targetPeriodKey: batchBody.targetPeriodKey,
+          events: [
+            {
+              clusterIds: [batchBody.clusters[0].id],
+              domain: 'macro_finance',
+              titleZh: '主要央行年末美元流动性操作平稳',
+              summaryZh: '欧亚主要央行表示年末跨境资金面充裕，融资利率维持在政策目标区间内。',
+              importanceScore: 8.1,
+              tags: ['央行', '流动性'],
+              isBreaking: false,
+            },
+          ],
+          digestOverviewZh: freshOverview,
+        }),
+      });
+      expect(submitRes.status).toBe(200);
+      const submitBody = await submitRes.json();
+      expect(submitBody.digestDispatched).toBe(true);
+      expect(submitBody.digestPeriodKey).toBe('2026-12-25-morning');
+
+      const indigoCardsAfterSubmit = h.sentCards.filter(
+        (c) => c.card?.header?.template === 'indigo'
+      );
+      expect(indigoCardsAfterSubmit).toHaveLength(1);
+      const sentDigestJson = JSON.stringify(indigoCardsAfterSubmit[0].card);
+      expect(sentDigestJson).toContain('全球主要央行年末美元流动性保持平稳');
+      expect(sentDigestJson).toContain('主要央行年末美元流动性操作平稳');
+
+      // 3. Subsequent 08:30 cron tick MUST NOT send a second morning digest
+      const cron0830 = await h.orchestrator.runTick({ now: t0830, trigger: 'cron' });
+      expect(cron0830.stats.digestDispatched).toBe(false);
+      expect(h.sentCards.filter((c) => c.card?.header?.template === 'indigo')).toHaveLength(1);
+
+      // 4. Subsequent 09:02 AGY submit (still inside 120-min window) MUST NOT send a second morning digest
+      const submit0902Res = await fetch(`${h.baseUrl}/api/worker/submit-results`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer test-worker-token-beta',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          now: t0902.toISOString(),
+          events: [
+            {
+              domain: 'science',
+              titleZh: '量子纠错实验刷新相干时间纪录',
+              summaryZh: '研究团队在超导量子比特阵列上实现逻辑错误率显著下降。',
+              importanceScore: 7.9,
+              tags: ['量子计算'],
+              isBreaking: false,
+            },
+          ],
+          digestOverviewZh: null,
+        }),
+      });
+      expect(submit0902Res.status).toBe(200);
+      const submit0902Body = await submit0902Res.json();
+      expect(submit0902Body.digestDispatched).toBe(false);
+      expect(h.sentCards.filter((c) => c.card?.header?.template === 'indigo')).toHaveLength(1);
+    });
+
+    it('still dispatches due morning digest on 08:02 pending-batches when 0 new clusters arrive (shouldRunLlm: false) and supports 120-min window recovery at 09:30', async () => {
+      // Part A: 08:02 pending-batches with 0 new clusters & pre-existing pendingOverview -> dispatches immediately
+      const h1 = await startHarness();
+      activeHarnesses.push(h1);
+
+      const t0800 = new Date('2026-12-25T00:00:00Z'); // 08:00 UTC+8
+      const t0802 = new Date('2026-12-25T00:02:00Z'); // 08:02 UTC+8
+
+      await h1.store.upsertEvents([
+        {
+          id: 'evt-pre-curated-1',
+          domain: 'tech_ai',
+          titleZh: '新一代开源多模态模型正式发布',
+          summaryZh: '该开源模型在代码与视觉推理评测中达到领先水平。',
+          importanceScore: 8.2,
+          curatedBy: 'agy',
+          isBreaking: false,
+          breakingPushed: true,
+          sources: [{ sourceName: 'Hugging Face', url: 'https://huggingface.co/blog/release' }],
+          createdAt: new Date('2026-12-24T23:00:00Z').toISOString(),
+          publishedAt: new Date('2026-12-24T23:00:00Z').toISOString(),
+          dateKey: '2026-12-25',
+        },
+      ]);
+      // Mark lastTickAt fresh and pendingOverview already generated at 07:45 so shouldRunLlm === false
+      await h1.store.saveAgyHealth({
+        lastTickAt: t0800.toISOString(),
+        pendingOverview: {
+          overviewZh: '• 开源多模态模型推理性能跃升\n• 全球算力生态持续演进',
+          slot: 'morning',
+          periodKey: '2026-12-25-morning',
+          generatedAt: new Date('2026-12-24T23:45:00Z').toISOString(),
+        },
+      });
+
+      const res0802 = await fetch(
+        `${h1.baseUrl}/api/worker/pending-batches?now=${encodeURIComponent(t0802.toISOString())}`,
+        { headers: { Authorization: 'Bearer test-worker-token-beta' } }
+      );
+      expect(res0802.status).toBe(200);
+      const body0802 = await res0802.json();
+      expect(body0802.shouldRunLlm).toBe(false);
+      expect(body0802.digestDispatched).toBe(true);
+      expect(body0802.digestPeriodKey).toBe('2026-12-25-morning');
+      expect(h1.sentCards.filter((c) => c.card?.header?.template === 'indigo')).toHaveLength(1);
+
+      // Part B: Missed 08:00 slot recovered cleanly at 09:30 UTC+8 (90m late, inside 120m window)
+      const h2 = await startHarness();
+      activeHarnesses.push(h2);
+      const t0930 = new Date('2026-12-25T01:30:00Z'); // 09:30 UTC+8
+      await h2.store.upsertEvents([
+        {
+          id: 'evt-late-window-1',
+          domain: 'science',
+          titleZh: '核聚变等离子体约束时间再破纪录',
+          summaryZh: '国际联合实验装置实现更长稳态运行。',
+          importanceScore: 8.3,
+          curatedBy: 'agy',
+          isBreaking: false,
+          breakingPushed: true,
+          sources: [{ sourceName: 'Nature', url: 'https://nature.com/fusion-2026' }],
+          createdAt: new Date('2026-12-25T00:30:00Z').toISOString(),
+          publishedAt: new Date('2026-12-25T00:30:00Z').toISOString(),
+          dateKey: '2026-12-25',
+        },
+      ]);
+
+      const lateRes = await h2.orchestrator.dispatchDueDigestIfReady({
+        now: t0930,
+        forceIgnoreWait: true,
+      });
+      expect(lateRes.dispatched).toBe(true);
+      expect(lateRes.periodKey).toBe('2026-12-25-morning');
+      expect(h2.sentCards.filter((c) => c.card?.header?.template === 'indigo')).toHaveLength(1);
+
+      // Calling again at 09:45 returns already_sent with 0 extra pushes
+      const dupRes = await h2.orchestrator.dispatchDueDigestIfReady({
+        now: new Date('2026-12-25T01:45:00Z'),
+        forceIgnoreWait: true,
+      });
+      expect(dupRes.dispatched).toBe(false);
+      expect(dupRes.reason).toBe('already_sent');
+      expect(h2.sentCards.filter((c) => c.card?.header?.template === 'indigo')).toHaveLength(1);
+    });
+  });
 });

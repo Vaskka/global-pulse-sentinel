@@ -137,6 +137,8 @@ export function createAgyBridge({
     return { reclaimedCount: expiredIds.length, reclaimedIds: expiredIds };
   }
 
+  const DIGEST_WINDOW_MINUTES = 120;
+
   async function detectDigestOverviewTarget(now, settings, prevHealth = null) {
     const nowDate = now instanceof Date ? now : new Date(now);
     const nowMs = nowDate.getTime();
@@ -148,7 +150,7 @@ export function createAgyBridge({
       timeZone,
       morningTime,
       eveningTime,
-      windowMinutes: 45,
+      windowMinutes: DIGEST_WINDOW_MINUTES,
     });
 
     let candidate = null;

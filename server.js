@@ -151,10 +151,16 @@ export function createApp({
   firebaseConfigPath,
   distDir = path.resolve(process.cwd(), 'dist'),
   notifier = {},
+  catchupStaleMs = Number(process.env.CATCHUP_STALE_MS || 15 * 60 * 1000),
 } = {}) {
   if (!store) {
     throw new Error('createApp requires a store instance');
   }
+
+  const effectiveCatchupStaleMs =
+    Number.isFinite(Number(catchupStaleMs)) && Number(catchupStaleMs) >= 0
+      ? Number(catchupStaleMs)
+      : 15 * 60 * 1000;
 
   let latestConsoleUrl = process.env.PUBLIC_CONSOLE_URL || '';
   const getConsoleUrl = () => latestConsoleUrl;
@@ -484,13 +490,63 @@ export function createApp({
         req.query.leaseMinutes !== undefined && req.query.leaseMinutes !== ''
           ? Number(req.query.leaseMinutes)
           : undefined;
+
+      let catchupTriggered = false;
+      if (!dryRun && effectiveOrchestrator && typeof effectiveOrchestrator.runTick === 'function') {
+        try {
+          const agyHealth = await store.getAgyHealth();
+          const lastTickMs = Date.parse(agyHealth?.lastTickAt || '');
+          const isStale =
+            !Number.isFinite(lastTickMs) || now.getTime() - lastTickMs >= effectiveCatchupStaleMs;
+          if (isStale) {
+            const catchupRes = await effectiveOrchestrator.runTick({
+              now,
+              trigger: 'worker_catchup',
+              skipDigest: true,
+              skipWatchdog: true,
+            });
+            catchupTriggered = Boolean(catchupRes && !catchupRes.skipped);
+          }
+        } catch (err) {
+          console.warn('[worker] Catch-up ingestion skipped due to error:', err?.message || err);
+        }
+      }
+
       const payload = await bridge.getPendingBatches({
         now,
         maxClusters,
         ...(Number.isFinite(leaseMinutes) ? { leaseMinutes } : {}),
         dryRun,
       });
-      res.json(payload);
+
+      let digestDispatched = false;
+      let digestPeriodKey = null;
+      if (
+        !dryRun &&
+        !payload.shouldRunLlm &&
+        effectiveOrchestrator &&
+        typeof effectiveOrchestrator.dispatchDueDigestIfReady === 'function'
+      ) {
+        try {
+          const digestRes = await effectiveOrchestrator.dispatchDueDigestIfReady({
+            now,
+            forceIgnoreWait: true,
+          });
+          if (digestRes?.dispatched) {
+            digestDispatched = true;
+            digestPeriodKey = digestRes.periodKey || null;
+          }
+        } catch (err) {
+          console.warn('[worker] Due digest dispatch warning:', err?.message || err);
+        }
+      }
+
+      res.json({
+        ...payload,
+        catchupTriggered,
+        digestDispatched,
+        digestPeriodKey,
+      });
     })
   );
 
@@ -500,6 +556,9 @@ export function createApp({
     asyncRoute(async (req, res) => {
       const now = req.body?.now ? new Date(req.body.now) : new Date();
       const result = await bridge.submitResults(req.body || {}, { now });
+
+      let digestDispatched = false;
+      let digestPeriodKey = null;
       if (!result?.idempotentReplay) {
         await store.addRunLog({
           type: 'agy_submit',
@@ -517,8 +576,31 @@ export function createApp({
           },
           createdAt: now.toISOString(),
         });
+
+        if (
+          effectiveOrchestrator &&
+          typeof effectiveOrchestrator.dispatchDueDigestIfReady === 'function'
+        ) {
+          try {
+            const digestRes = await effectiveOrchestrator.dispatchDueDigestIfReady({
+              now,
+              forceIgnoreWait: true,
+            });
+            if (digestRes?.dispatched) {
+              digestDispatched = true;
+              digestPeriodKey = digestRes.periodKey || null;
+            }
+          } catch (err) {
+            console.warn('[worker] Post-submit digest dispatch warning:', err?.message || err);
+          }
+        }
       }
-      res.json(result);
+
+      res.json({
+        ...result,
+        digestDispatched,
+        digestPeriodKey,
+      });
     })
   );
 
