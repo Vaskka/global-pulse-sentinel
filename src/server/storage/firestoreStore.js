@@ -126,6 +126,55 @@ function sortRawBatches(batches) {
   });
 }
 
+const CONSUMED_CLUSTER_STATUSES = ['curated', 'discarded_by_agy', 'fallback_promoted'];
+const CONSUMED_CLUSTER_STATUS_SET = new Set(CONSUMED_CLUSTER_STATUSES);
+
+const RAW_BATCH_METADATA_FIELDS = [
+  'batchId',
+  'dateKey',
+  'itemCount',
+  'passedCount',
+  'filteredCount',
+  'coldArchived',
+  'archivedAt',
+  'createdAt',
+  'partIndex',
+  'partCount',
+  'parentBatchId',
+];
+
+const EVENT_METADATA_FIELDS = [
+  'dateKey',
+  'createdAt',
+  'publishedAt',
+  'updatedAt',
+  'coldArchived',
+  'archivedAt',
+  'starred',
+  'isBreaking',
+  'importanceScore',
+  'algoScore',
+];
+
+function projectRawBatchMetadata(doc) {
+  const out = { id: doc.id };
+  for (const field of RAW_BATCH_METADATA_FIELDS) {
+    if (doc[field] !== undefined) out[field] = doc[field];
+  }
+  if (out.itemCount === undefined && Array.isArray(doc.items)) {
+    out.itemCount = doc.items.length;
+  }
+  return out;
+}
+
+function projectEventMetadata(doc) {
+  const out = { id: doc.id };
+  for (const field of EVENT_METADATA_FIELDS) {
+    if (doc[field] !== undefined) out[field] = doc[field];
+  }
+  return out;
+}
+
 function createDefaultAgyHealth() {
   return {
     id: 'agy_worker_health',
@@ -817,16 +866,18 @@ export function createMemoryStore(options = {}) {
       });
     },
 
-    async getRawBatchesByDate(dateKey) {
-      return sortRawBatches(
+    async getRawBatchesByDate(dateKey, { metadataOnly = false } = {}) {
+      const list = sortRawBatches(
         Array.from(collections[COLLECTIONS.RAW_BATCHES].values()).filter(
           (b) => b.dateKey === dateKey
         )
-      ).map(clone);
+      );
+      return list.map((b) => clone(metadataOnly ? projectRawBatchMetadata(b) : b));
     },
 
-    async getAllRawBatches() {
-      return sortRawBatches(Array.from(collections[COLLECTIONS.RAW_BATCHES].values())).map(clone);
+    async getAllRawBatches({ metadataOnly = false } = {}) {
+      const list = sortRawBatches(Array.from(collections[COLLECTIONS.RAW_BATCHES].values()));
+      return list.map((b) => clone(metadataOnly ? projectRawBatchMetadata(b) : b));
     },
 
     async markRawBatchesArchived(ids, meta = {}) {
@@ -887,6 +938,31 @@ export function createMemoryStore(options = {}) {
       return list.map(clone);
     },
 
+    async getPendingClustersByIds(ids) {
+      const uniqueIds = Array.from(new Set((ids || []).filter(Boolean)));
+      const found = [];
+      for (const id of uniqueIds) {
+        const doc = collections[COLLECTIONS.PENDING_CLUSTERS].get(id);
+        if (doc) found.push(clone(doc));
+      }
+      return found;
+    },
+
+    async getConsumedPendingClustersOlderThan(cutoffIso, limit = 400) {
+      const cutoffMs = toMs(cutoffIso);
+      const max = Math.max(1, Number(limit || 400));
+      const ids = [];
+      for (const doc of collections[COLLECTIONS.PENDING_CLUSTERS].values()) {
+        if (!CONSUMED_CLUSTER_STATUS_SET.has(doc.status)) continue;
+        const tsMs = toMs(doc.updatedAt || doc.createdAt);
+        if (tsMs > 0 && tsMs < cutoffMs) {
+          ids.push(doc.id);
+          if (ids.length >= max) break;
+        }
+      }
+      return ids;
+    },
+
     async updatePendingClusters(ids, patch) {
       const nowIso = new Date().toISOString();
       let count = 0;
@@ -933,8 +1009,10 @@ export function createMemoryStore(options = {}) {
       return filterAndSortEvents(all, filters).map(clone);
     },
 
-    async getAllEvents() {
-      return Array.from(collections[COLLECTIONS.EVENTS].values()).map(clone);
+    async getAllEvents({ metadataOnly = false } = {}) {
+      return Array.from(collections[COLLECTIONS.EVENTS].values()).map((e) =>
+        clone(metadataOnly ? projectEventMetadata(e) : e)
+      );
     },
 
     async getEvent(id) {
@@ -1105,6 +1183,12 @@ export function createMemoryStore(options = {}) {
       return Array.from(pending).sort();
     },
 
+    async clearPendingBackupDate(_dateKey) {
+      return true;
+    },
+
+    clearCaches() {},
+
     async addRunLog(entry) {
       const nowIso = new Date().toISOString();
       const id = entry.id || `log_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
@@ -1147,6 +1231,44 @@ export function createFirestoreStore(options = {}) {
         }
       : initFirebaseAdmin({ configPath: options.configPath });
 
+  const CACHE_TTL_MS = {
+    sources: 5 * 60 * 1000,
+    settings: 60 * 1000,
+    secrets: 60 * 1000,
+    filterRules: 5 * 60 * 1000,
+    dedupIndex: 5 * 60 * 1000,
+    backupDatesIndex: 5 * 60 * 1000,
+  };
+
+  const cacheStore = {
+    sources: null,
+    settings: null,
+    secrets: null,
+    filterRules: null,
+    dedupIndex: null,
+    backupDatesIndex: null,
+  };
+
+  function readCache(key) {
+    const entry = cacheStore[key];
+    if (!entry || Date.now() >= entry.expiresAt) return undefined;
+    return clone(entry.value);
+  }
+
+  function writeCache(key, value) {
+    cacheStore[key] = {
+      value: clone(value),
+      expiresAt: Date.now() + CACHE_TTL_MS[key],
+    };
+    return clone(value);
+  }
+
+  function clearCaches() {
+    for (const key of Object.keys(cacheStore)) {
+      cacheStore[key] = null;
+    }
+  }
+
   let seedPromise = null;
 
   async function ensureSeeded() {
@@ -1163,52 +1285,62 @@ export function createFirestoreStore(options = {}) {
         ]);
 
         if (sourcesSnap.empty) {
+          const seededSources = [];
           for (const chunk of chunkArray(DEFAULT_SOURCES, 400)) {
             const batch = db.batch();
             for (const src of chunk) {
               const ref = db.collection(COLLECTIONS.SOURCES).doc(src.id);
-              batch.set(
-                ref,
-                stripUndefined({
-                  consecutiveFailures: 0,
-                  backoffUntil: null,
-                  lastFetchedAt: null,
-                  etag: null,
-                  lastModified: null,
-                  lastError: null,
-                  ...src,
-                  updatedAt: nowIso,
-                })
-              );
+              const doc = stripUndefined({
+                consecutiveFailures: 0,
+                backoffUntil: null,
+                lastFetchedAt: null,
+                etag: null,
+                lastModified: null,
+                lastError: null,
+                ...src,
+                updatedAt: nowIso,
+              });
+              batch.set(ref, doc);
+              seededSources.push(doc);
             }
             await batch.commit();
           }
+          writeCache('sources', seededSources);
         }
 
         const writes = [];
         if (!rulesSnap.exists) {
-          writes.push(
-            db
-              .collection(COLLECTIONS.FILTER_RULES)
-              .doc('default')
-              .set(stripUndefined({ id: 'default', ...DEFAULT_FILTER_RULES, updatedAt: nowIso }))
-          );
+          const initialRules = stripUndefined({
+            id: 'default',
+            ...DEFAULT_FILTER_RULES,
+            updatedAt: nowIso,
+          });
+          writes.push(db.collection(COLLECTIONS.FILTER_RULES).doc('default').set(initialRules));
+          writeCache('filterRules', initialRules);
+        } else {
+          writeCache('filterRules', {
+            id: 'default',
+            ...DEFAULT_FILTER_RULES,
+            ...rulesSnap.data(),
+          });
         }
         if (!settingsSnap.exists) {
-          writes.push(
-            db
-              .collection(COLLECTIONS.APP_SETTINGS)
-              .doc('default')
-              .set(stripUndefined(createInitialSettings()))
-          );
+          const initialSettings = stripUndefined(createInitialSettings());
+          writes.push(db.collection(COLLECTIONS.APP_SETTINGS).doc('default').set(initialSettings));
+          writeCache('settings', initialSettings);
+        } else {
+          writeCache('settings', {
+            ...createInitialSettings(),
+            ...settingsSnap.data(),
+            id: 'default',
+          });
         }
         if (!secretsSnap.exists) {
-          writes.push(
-            db
-              .collection(COLLECTIONS.SERVER_SECRETS)
-              .doc('default')
-              .set(stripUndefined(createInitialSecrets()))
-          );
+          const initialSecrets = stripUndefined(createInitialSecrets());
+          writes.push(db.collection(COLLECTIONS.SERVER_SECRETS).doc('default').set(initialSecrets));
+          writeCache('secrets', initialSecrets);
+        } else {
+          writeCache('secrets', normalizeSecretsRecord({ id: 'default', ...secretsSnap.data() }));
         }
         if (!agySnap.exists) {
           writes.push(
@@ -1229,6 +1361,92 @@ export function createFirestoreStore(options = {}) {
     return seedPromise;
   }
 
+  async function ensureBackupDatesIndex() {
+    const cached = readCache('backupDatesIndex');
+    if (cached !== undefined) return cached;
+
+    const ref = db.collection(COLLECTIONS.SYSTEM_STATE).doc('backup_dates_index');
+    const snap = await ref.get();
+    if (snap.exists) {
+      const data = snap.data() || {};
+      return writeCache('backupDatesIndex', {
+        id: 'backup_dates_index',
+        unarchivedDates:
+          data.unarchivedDates && typeof data.unarchivedDates === 'object'
+            ? data.unarchivedDates
+            : {},
+        updatedAt: data.updatedAt || null,
+      });
+    }
+
+    // One-time bootstrap using lightweight .select('dateKey') projections
+    const [rawSnap, eventSnap, digestSnap] = await Promise.all([
+      db.collection(COLLECTIONS.RAW_BATCHES).where('coldArchived', '==', false).select('dateKey').get(),
+      db.collection(COLLECTIONS.EVENTS).where('coldArchived', '==', false).select('dateKey').get(),
+      db.collection(COLLECTIONS.DIGESTS).where('coldArchived', '==', false).select('dateKey').get(),
+    ]);
+
+    const unarchivedDates = {};
+    for (const s of [rawSnap, eventSnap, digestSnap]) {
+      for (const d of s.docs) {
+        const dk = d.data()?.dateKey;
+        if (typeof dk === 'string' && dk) {
+          unarchivedDates[dk] = true;
+        }
+      }
+    }
+
+    const indexDoc = {
+      id: 'backup_dates_index',
+      unarchivedDates,
+      updatedAt: new Date().toISOString(),
+    };
+    await ref.set(indexDoc);
+    return writeCache('backupDatesIndex', indexDoc);
+  }
+
+  async function recordPendingBackupDates(dateKeys) {
+    const uniqueDates = Array.from(
+      new Set((dateKeys || []).filter((dk) => typeof dk === 'string' && dk))
+    );
+    if (uniqueDates.length === 0) return;
+
+    const index = await ensureBackupDatesIndex();
+    const current = index.unarchivedDates || {};
+    const missing = uniqueDates.filter((dk) => !current[dk]);
+    if (missing.length === 0) return;
+
+    const nextDates = { ...current };
+    for (const dk of missing) {
+      nextDates[dk] = true;
+    }
+    const nextDoc = {
+      id: 'backup_dates_index',
+      unarchivedDates: nextDates,
+      updatedAt: new Date().toISOString(),
+    };
+    await db.collection(COLLECTIONS.SYSTEM_STATE).doc('backup_dates_index').set(nextDoc);
+    writeCache('backupDatesIndex', nextDoc);
+  }
+
+  async function clearPendingBackupDate(dateKey) {
+    if (!dateKey || typeof dateKey !== 'string') return false;
+    const index = await ensureBackupDatesIndex();
+    const current = index.unarchivedDates || {};
+    if (!current[dateKey]) return false;
+
+    const nextDates = { ...current };
+    delete nextDates[dateKey];
+    const nextDoc = {
+      id: 'backup_dates_index',
+      unarchivedDates: nextDates,
+      updatedAt: new Date().toISOString(),
+    };
+    await db.collection(COLLECTIONS.SYSTEM_STATE).doc('backup_dates_index').set(nextDoc);
+    writeCache('backupDatesIndex', nextDoc);
+    return true;
+  }
+
   return {
     kind: 'firestore',
     db,
@@ -1237,6 +1455,8 @@ export function createFirestoreStore(options = {}) {
     databaseId,
     config,
     ensureSeeded,
+    clearCaches,
+    clearPendingBackupDate,
 
     async verifyIdToken(idToken) {
       return auth.verifyIdToken(idToken);
@@ -1280,15 +1500,20 @@ export function createFirestoreStore(options = {}) {
     },
 
     async getDedupIndex() {
+      const cached = readCache('dedupIndex');
+      if (cached !== undefined) return cached;
+
       const snap = await db.collection(COLLECTIONS.SYSTEM_STATE).doc('dedup_index').get();
-      if (!snap.exists) return createDefaultDedupIndex();
+      if (!snap.exists) {
+        return writeCache('dedupIndex', createDefaultDedupIndex());
+      }
       const data = snap.data();
-      return {
+      return writeCache('dedupIndex', {
         id: 'dedup_index',
         urls: data?.urls || {},
         titleHashes: data?.titleHashes || {},
         updatedAt: data?.updatedAt || null,
-      };
+      });
     },
 
     async saveDedupIndex(index) {
@@ -1299,13 +1524,17 @@ export function createFirestoreStore(options = {}) {
         updatedAt: new Date().toISOString(),
       };
       await db.collection(COLLECTIONS.SYSTEM_STATE).doc('dedup_index').set(doc);
-      return doc;
+      return writeCache('dedupIndex', doc);
     },
 
     async getSources() {
       await ensureSeeded();
+      const cached = readCache('sources');
+      if (cached !== undefined) return cached;
+
       const snap = await db.collection(COLLECTIONS.SOURCES).get();
-      return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      return writeCache('sources', list);
     },
 
     async upsertSource(source) {
@@ -1318,8 +1547,12 @@ export function createFirestoreStore(options = {}) {
           .replace(/[^a-z0-9]+/g, '_')
           .slice(0, 24)}_${crypto.randomBytes(3).toString('hex')}`;
       const ref = db.collection(COLLECTIONS.SOURCES).doc(id);
-      const snap = await ref.get();
-      const existing = snap.exists ? snap.data() : {};
+      const cachedList = readCache('sources');
+      let existing = cachedList ? cachedList.find((s) => s.id === id) || null : null;
+      if (!existing && !cachedList) {
+        const snap = await ref.get();
+        existing = snap.exists ? snap.data() : {};
+      }
       const merged = stripUndefined({
         consecutiveFailures: 0,
         backoffUntil: null,
@@ -1332,12 +1565,21 @@ export function createFirestoreStore(options = {}) {
         authorityWeight: 0.75,
         language: 'en',
         type: 'rss',
-        ...existing,
+        ...(existing || {}),
         ...source,
         id,
         updatedAt: nowIso,
       });
       await ref.set(merged, { merge: true });
+
+      if (cachedList) {
+        const idx = cachedList.findIndex((s) => s.id === id);
+        if (idx >= 0) cachedList[idx] = merged;
+        else cachedList.push(merged);
+        writeCache('sources', cachedList);
+      } else {
+        cacheStore.sources = null;
+      }
       return merged;
     },
 
@@ -1346,16 +1588,26 @@ export function createFirestoreStore(options = {}) {
       const normalized = normalizeSourceHealthUpdates(updates);
       if (normalized.length === 0) return 0;
       const nowIso = new Date().toISOString();
+      const patchById = new Map();
       for (const chunk of chunkArray(normalized, 400)) {
         const batch = db.batch();
         for (const patch of chunk) {
           const { sourceId: _ignored, ...rest } = patch;
+          const payload = stripUndefined({ ...rest, id: patch.id, updatedAt: nowIso });
           const ref = db.collection(COLLECTIONS.SOURCES).doc(patch.id);
-          batch.set(ref, stripUndefined({ ...rest, id: patch.id, updatedAt: nowIso }), {
-            merge: true,
-          });
+          batch.set(ref, payload, { merge: true });
+          patchById.set(patch.id, payload);
         }
         await batch.commit();
+      }
+
+      const cachedList = readCache('sources');
+      if (cachedList) {
+        const updatedList = cachedList.map((src) => {
+          const patch = patchById.get(src.id);
+          return patch ? stripUndefined({ ...src, ...patch, id: src.id }) : src;
+        });
+        writeCache('sources', updatedList);
       }
       return normalized.length;
     },
@@ -1366,14 +1618,27 @@ export function createFirestoreStore(options = {}) {
       const snap = await ref.get();
       if (!snap.exists) return { deleted: false, id };
       await ref.delete();
+
+      const cachedList = readCache('sources');
+      if (cachedList) {
+        writeCache(
+          'sources',
+          cachedList.filter((s) => s.id !== id)
+        );
+      }
       return { deleted: true, id };
     },
 
     async getFilterRules() {
       await ensureSeeded();
+      const cached = readCache('filterRules');
+      if (cached !== undefined) return cached;
+
       const snap = await db.collection(COLLECTIONS.FILTER_RULES).doc('default').get();
-      if (!snap.exists) return { id: 'default', ...DEFAULT_FILTER_RULES };
-      return { id: 'default', ...DEFAULT_FILTER_RULES, ...snap.data() };
+      const doc = snap.exists
+        ? { id: 'default', ...DEFAULT_FILTER_RULES, ...snap.data() }
+        : { id: 'default', ...DEFAULT_FILTER_RULES };
+      return writeCache('filterRules', doc);
     },
 
     async saveFilterRules(rules) {
@@ -1387,14 +1652,19 @@ export function createFirestoreStore(options = {}) {
         updatedAt: new Date().toISOString(),
       });
       await ref.set(merged);
-      return merged;
+      return writeCache('filterRules', merged);
     },
 
     async getSettings() {
       await ensureSeeded();
+      const cached = readCache('settings');
+      if (cached !== undefined) return cached;
+
       const snap = await db.collection(COLLECTIONS.APP_SETTINGS).doc('default').get();
-      if (!snap.exists) return createInitialSettings();
-      return { ...createInitialSettings(), ...snap.data(), id: 'default' };
+      const doc = snap.exists
+        ? { ...createInitialSettings(), ...snap.data(), id: 'default' }
+        : createInitialSettings();
+      return writeCache('settings', doc);
     },
 
     async saveSettings(patch) {
@@ -1408,18 +1678,21 @@ export function createFirestoreStore(options = {}) {
         updatedAt: new Date().toISOString(),
       });
       await ref.set(merged);
-      return merged;
+      return writeCache('settings', merged);
     },
 
     async getSecrets() {
       await ensureSeeded();
+      const cached = readCache('secrets');
+      if (cached !== undefined) return cached;
+
       const snap = await db.collection(COLLECTIONS.SERVER_SECRETS).doc('default').get();
       if (!snap.exists) {
         const initial = createInitialSecrets();
         await db.collection(COLLECTIONS.SERVER_SECRETS).doc('default').set(initial);
-        return initial;
+        return writeCache('secrets', initial);
       }
-      return normalizeSecretsRecord({ id: 'default', ...snap.data() });
+      return writeCache('secrets', normalizeSecretsRecord({ id: 'default', ...snap.data() }));
     },
 
     async saveSecrets(patch) {
@@ -1428,7 +1701,7 @@ export function createFirestoreStore(options = {}) {
       const existing = await this.getSecrets();
       const merged = normalizeSecretsPatch(existing, patch);
       await ref.set(merged);
-      return merged;
+      return writeCache('secrets', merged);
     },
 
     async getAgyHealth() {
@@ -1456,14 +1729,25 @@ export function createFirestoreStore(options = {}) {
       const docs = buildRawBatchDocs(batch);
       if (docs.length === 1) {
         await db.collection(COLLECTIONS.RAW_BATCHES).doc(docs[0].id).set(docs[0]);
-        return docs[0];
-      }
-      for (const chunk of chunkArray(docs, 400)) {
-        const writeBatch = db.batch();
-        for (const doc of chunk) {
-          writeBatch.set(db.collection(COLLECTIONS.RAW_BATCHES).doc(doc.id), doc);
+      } else {
+        for (const chunk of chunkArray(docs, 400)) {
+          const writeBatch = db.batch();
+          for (const doc of chunk) {
+            writeBatch.set(db.collection(COLLECTIONS.RAW_BATCHES).doc(doc.id), doc);
+          }
+          await writeBatch.commit();
         }
-        await writeBatch.commit();
+      }
+
+      const unarchivedDates = docs
+        .filter((d) => d.coldArchived !== true && d.dateKey)
+        .map((d) => d.dateKey);
+      if (unarchivedDates.length > 0) {
+        await recordPendingBackupDates(unarchivedDates);
+      }
+
+      if (docs.length === 1) {
+        return docs[0];
       }
       return {
         ...docs[0],
@@ -1472,16 +1756,21 @@ export function createFirestoreStore(options = {}) {
       };
     },
 
-    async getRawBatchesByDate(dateKey) {
-      const snap = await db
-        .collection(COLLECTIONS.RAW_BATCHES)
-        .where('dateKey', '==', dateKey)
-        .get();
+    async getRawBatchesByDate(dateKey, { metadataOnly = false } = {}) {
+      let q = db.collection(COLLECTIONS.RAW_BATCHES).where('dateKey', '==', dateKey);
+      if (metadataOnly) {
+        q = q.select(...RAW_BATCH_METADATA_FIELDS);
+      }
+      const snap = await q.get();
       return sortRawBatches(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
     },
 
-    async getAllRawBatches() {
-      const snap = await db.collection(COLLECTIONS.RAW_BATCHES).get();
+    async getAllRawBatches({ metadataOnly = false } = {}) {
+      let q = db.collection(COLLECTIONS.RAW_BATCHES);
+      if (metadataOnly) {
+        q = q.select(...RAW_BATCH_METADATA_FIELDS);
+      }
+      const snap = await q.get();
       return sortRawBatches(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
     },
 
@@ -1558,6 +1847,42 @@ export function createFirestoreStore(options = {}) {
       return limit && limit > 0 ? list.slice(0, limit) : list;
     },
 
+    async getPendingClustersByIds(ids) {
+      const uniqueIds = Array.from(new Set((ids || []).filter(Boolean)));
+      if (uniqueIds.length === 0) return [];
+      const found = [];
+      for (const chunk of chunkArray(uniqueIds, 100)) {
+        const refs = chunk.map((id) => db.collection(COLLECTIONS.PENDING_CLUSTERS).doc(id));
+        const snaps = await db.getAll(...refs);
+        for (const snap of snaps) {
+          if (snap.exists) {
+            found.push({ id: snap.id, ...snap.data() });
+          }
+        }
+      }
+      return found;
+    },
+
+    async getConsumedPendingClustersOlderThan(cutoffIso, limit = 400) {
+      const cutoffMs = toMs(cutoffIso);
+      const max = Math.max(1, Number(limit || 400));
+      const snap = await db
+        .collection(COLLECTIONS.PENDING_CLUSTERS)
+        .where('status', 'in', CONSUMED_CLUSTER_STATUSES)
+        .select('status', 'updatedAt', 'createdAt')
+        .get();
+      const ids = [];
+      for (const d of snap.docs) {
+        const data = d.data() || {};
+        const tsMs = toMs(data.updatedAt || data.createdAt);
+        if (tsMs > 0 && tsMs < cutoffMs) {
+          ids.push(d.id);
+          if (ids.length >= max) break;
+        }
+      }
+      return ids;
+    },
+
     async updatePendingClusters(ids, patch) {
       if (!ids || ids.length === 0) return 0;
       const nowIso = new Date().toISOString();
@@ -1620,6 +1945,14 @@ export function createFirestoreStore(options = {}) {
         }
         await batch.commit();
       }
+
+      const unarchivedDates = saved
+        .filter((e) => e.coldArchived !== true && e.dateKey)
+        .map((e) => e.dateKey);
+      if (unarchivedDates.length > 0) {
+        await recordPendingBackupDates(unarchivedDates);
+      }
+
       return saved;
     },
 
@@ -1632,21 +1965,26 @@ export function createFirestoreStore(options = {}) {
           .get();
       } else {
         const requested = Number(filters.limit || 100);
-        const fetchLimit = filters.limit === 0 || filters.limit === null
-          ? 2000
-          : Math.min(2000, Math.max(400, requested * 4));
-        snap = await db
-          .collection(COLLECTIONS.EVENTS)
-          .orderBy('createdAt', 'desc')
-          .limit(fetchLimit)
-          .get();
+        const fetchLimit =
+          filters.limit === 0 || filters.limit === null
+            ? 1000
+            : Math.min(500, Math.max(requested, 100));
+        let q = db.collection(COLLECTIONS.EVENTS);
+        if (filters.since) {
+          q = q.where('createdAt', '>=', String(filters.since));
+        }
+        snap = await q.orderBy('createdAt', 'desc').limit(fetchLimit).get();
       }
       const docs = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
       return filterAndSortEvents(docs, filters);
     },
 
-    async getAllEvents() {
-      const snap = await db.collection(COLLECTIONS.EVENTS).get();
+    async getAllEvents({ metadataOnly = false } = {}) {
+      let q = db.collection(COLLECTIONS.EVENTS);
+      if (metadataOnly) {
+        q = q.select(...EVENT_METADATA_FIELDS);
+      }
+      const snap = await q.get();
       return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
     },
 
@@ -1682,6 +2020,8 @@ export function createFirestoreStore(options = {}) {
       const snap = await db
         .collection(COLLECTIONS.EVENTS)
         .where('breakingPushed', '==', false)
+        .where('isBreaking', '==', true)
+        .limit(50)
         .get();
       return snap.docs
         .map((d) => ({ id: d.id, ...d.data() }))
@@ -1752,6 +2092,9 @@ export function createFirestoreStore(options = {}) {
         updatedAt: nowIso,
       });
       await db.collection(COLLECTIONS.DIGESTS).doc(id).set(doc);
+      if (doc.coldArchived !== true && doc.dateKey) {
+        await recordPendingBackupDates([doc.dateKey]);
+      }
       return doc;
     },
 
@@ -1812,6 +2155,9 @@ export function createFirestoreStore(options = {}) {
         createdAt: record.createdAt || nowIso,
       });
       await db.collection(COLLECTIONS.COLD_BACKUPS).doc(dateKey).set(doc, { merge: true });
+      if (doc.status === 'archived' && dateKey) {
+        await clearPendingBackupDate(dateKey);
+      }
       return doc;
     },
 
@@ -1825,21 +2171,10 @@ export function createFirestoreStore(options = {}) {
     },
 
     async getPendingBackupDates(todayDateKey) {
-      const [rawSnap, eventSnap, digestSnap] = await Promise.all([
-        db.collection(COLLECTIONS.RAW_BATCHES).where('coldArchived', '==', false).get(),
-        db.collection(COLLECTIONS.EVENTS).where('coldArchived', '==', false).get(),
-        db.collection(COLLECTIONS.DIGESTS).where('coldArchived', '==', false).get(),
-      ]);
-      const pending = new Set();
-      for (const snap of [rawSnap, eventSnap, digestSnap]) {
-        for (const doc of snap.docs) {
-          const dk = doc.data()?.dateKey;
-          if (dk && dk < todayDateKey) {
-            pending.add(dk);
-          }
-        }
-      }
-      return Array.from(pending).sort();
+      const index = await ensureBackupDatesIndex();
+      return Object.keys(index.unarchivedDates || {})
+        .filter((dk) => dk && dk < todayDateKey)
+        .sort();
     },
 
     async addRunLog(entry) {

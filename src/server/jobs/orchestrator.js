@@ -218,7 +218,7 @@ export function createOrchestrator({
       await Promise.all([
         store.listEvents({ since: sinceIso, limit: 300, sort: 'score' }),
         slot === 'morning' ? store.getOvernightDeferredEvents() : Promise.resolve([]),
-        store.getRawBatchesByDate(dateKey),
+        store.getRawBatchesByDate(dateKey, { metadataOnly: true }),
         store.getPendingBackupDates(dateKey),
         store.getPendingClusters({ status: ['pending', 'leased'], limit: 200 }),
       ]);
@@ -701,6 +701,7 @@ export function createOrchestrator({
       digestPeriodKey: null,
       purgedRawBatches: 0,
       purgedEvents: 0,
+      purgedConsumedClusters: 0,
       skippedUnarchivedCount: 0,
     };
 
@@ -1043,9 +1044,13 @@ export function createOrchestrator({
         ((zoned.hour >= 3 && zoned.hour <= 5) || trigger === 'purge');
 
       if (shouldRunPurge) {
-        const [allRawBatches, allEvents] = await Promise.all([
-          store.getAllRawBatches(),
-          store.getAllEvents(),
+        const cutoff24hIso = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
+        const [allRawBatches, allEvents, oldConsumedClusterIds] = await Promise.all([
+          store.getAllRawBatches({ metadataOnly: true }),
+          store.getAllEvents({ metadataOnly: true }),
+          typeof store.getConsumedPendingClustersOlderThan === 'function'
+            ? store.getConsumedPendingClustersOlderThan(cutoff24hIso, 400)
+            : Promise.resolve([]),
         ]);
         const purgePlan = filterSafeToPurge({
           rawBatches: allRawBatches,
@@ -1063,11 +1068,15 @@ export function createOrchestrator({
         if (eventIdsToDelete.length > 0) {
           summary.purgedEvents = await store.deleteEvents(eventIdsToDelete);
         }
+        if (oldConsumedClusterIds.length > 0) {
+          summary.purgedConsumedClusters = await store.deletePendingClusters(oldConsumedClusterIds);
+        }
         summary.skippedUnarchivedCount = purgePlan.skippedUnarchivedCount || 0;
 
         const hasMorePendingPurge =
           (purgePlan.rawBatchIds?.length || 0) > PURGE_CAP_PER_TICK ||
-          (purgePlan.eventIds?.length || 0) > PURGE_CAP_PER_TICK;
+          (purgePlan.eventIds?.length || 0) > PURGE_CAP_PER_TICK ||
+          oldConsumedClusterIds.length >= 400;
 
         if (!hasMorePendingPurge) {
           await store.saveAgyHealth({ lastPurgeDateKey: zoned.dateKey });

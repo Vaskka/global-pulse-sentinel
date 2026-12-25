@@ -106,13 +106,47 @@ export function createAgyBridge({
     const nowDate = now instanceof Date ? now : new Date(now);
     const nowMs = nowDate.getTime();
 
-    const leasedClusters = await store.getPendingClusters({ status: 'leased', limit: 200 });
-    const expiredIds = leasedClusters
-      .filter((c) => {
-        const expMs = Date.parse(c.leaseExpiresAt || '');
-        return !Number.isFinite(expMs) || expMs <= nowMs;
-      })
-      .map((c) => c.id);
+    const health = await store.getAgyHealth();
+    const activeBatches = Array.isArray(health.activeBatches) ? health.activeBatches : [];
+    if (activeBatches.length === 0) {
+      return { reclaimedCount: 0, reclaimedIds: [] };
+    }
+
+    const expiredBatches = [];
+    const unexpiredBatches = [];
+    for (const b of activeBatches) {
+      const expMs = Date.parse(b?.leaseExpiresAt || '');
+      if (Number.isFinite(expMs) && expMs > nowMs) {
+        unexpiredBatches.push(b);
+      } else {
+        expiredBatches.push(b);
+      }
+    }
+
+    if (expiredBatches.length === 0) {
+      return { reclaimedCount: 0, reclaimedIds: [] };
+    }
+
+    const candidateIds = Array.from(
+      new Set(
+        expiredBatches.flatMap((b) => (Array.isArray(b?.clusterIds) ? b.clusterIds : [])).filter(Boolean)
+      )
+    );
+
+    let expiredIds = [];
+    if (candidateIds.length > 0) {
+      const docs =
+        typeof store.getPendingClustersByIds === 'function'
+          ? await store.getPendingClustersByIds(candidateIds)
+          : await store.getPendingClusters({ status: 'leased', limit: 200 });
+      expiredIds = docs
+        .filter((c) => {
+          if (!c || c.status !== 'leased') return false;
+          const expMs = Date.parse(c.leaseExpiresAt || '');
+          return !Number.isFinite(expMs) || expMs <= nowMs;
+        })
+        .map((c) => c.id);
+    }
 
     if (expiredIds.length > 0) {
       await store.updatePendingClusters(expiredIds, {
@@ -123,16 +157,7 @@ export function createAgyBridge({
       });
     }
 
-    const health = await store.getAgyHealth();
-    const activeBatches = Array.isArray(health.activeBatches) ? health.activeBatches : [];
-    const unexpiredBatches = activeBatches.filter((b) => {
-      const expMs = Date.parse(b?.leaseExpiresAt || '');
-      return Number.isFinite(expMs) && expMs > nowMs;
-    });
-
-    if (unexpiredBatches.length !== activeBatches.length) {
-      await store.saveAgyHealth({ activeBatches: unexpiredBatches });
-    }
+    await store.saveAgyHealth({ activeBatches: unexpiredBatches });
 
     return { reclaimedCount: expiredIds.length, reclaimedIds: expiredIds };
   }
@@ -535,8 +560,24 @@ export function createAgyBridge({
     const activeBatch = batchId ? activeBatches.find((b) => b?.batchId === batchId) || null : null;
 
     const rawEvents = Array.isArray(payload.events) ? payload.events : [];
-    const allKnownClusters = await store.getPendingClusters({ status: 'all', limit: 500 });
-    const clusterById = new Map(allKnownClusters.map((c) => [c.id, c]));
+    const referencedClusterIds = Array.from(
+      new Set(
+        rawEvents.flatMap((item) => {
+          if (!item || typeof item !== 'object') return [];
+          return [
+            ...(Array.isArray(item.clusterIds) ? item.clusterIds : []),
+            ...(item.clusterId ? [item.clusterId] : []),
+          ].filter(Boolean);
+        })
+      )
+    );
+    const knownClusters =
+      referencedClusterIds.length > 0
+        ? typeof store.getPendingClustersByIds === 'function'
+          ? await store.getPendingClustersByIds(referencedClusterIds)
+          : await store.getPendingClusters({ status: 'all', limit: 500 })
+        : [];
+    const clusterById = new Map(knownClusters.map((c) => [c.id, c]));
 
     const curatedClusterIds = new Set();
     const normalizedEvents = [];
@@ -805,22 +846,33 @@ export function createAgyBridge({
 
     // Early lease release: release matching batchId (or all active leases on quota_exhausted/offline)
     const activeBatches = Array.isArray(prevHealth.activeBatches) ? prevHealth.activeBatches : [];
-    const leasedClusters = await store.getPendingClusters({ status: 'leased', limit: 200 });
     const idsToRelease = new Set();
 
-    if (normalizedStatus === 'quota_exhausted' || normalizedStatus === 'offline') {
-      for (const c of leasedClusters) idsToRelease.add(c.id);
-      for (const b of activeBatches) {
-        for (const cid of b?.clusterIds || []) idsToRelease.add(cid);
-      }
-    } else if (cleanBatchId) {
-      for (const c of leasedClusters) {
-        if (c.leaseBatchId === cleanBatchId) idsToRelease.add(c.id);
-      }
-      const matchedBatch = activeBatches.find((b) => b?.batchId === cleanBatchId);
-      for (const cid of matchedBatch?.clusterIds || []) {
-        if (leasedClusters.some((c) => c.id === cid)) {
-          idsToRelease.add(cid);
+    if (activeBatches.length > 0) {
+      const candidateBatchIds =
+        normalizedStatus === 'quota_exhausted' || normalizedStatus === 'offline'
+          ? activeBatches.flatMap((b) => (Array.isArray(b?.clusterIds) ? b.clusterIds : []))
+          : cleanBatchId
+            ? activeBatches
+                .filter((b) => b?.batchId === cleanBatchId)
+                .flatMap((b) => (Array.isArray(b?.clusterIds) ? b.clusterIds : []))
+            : [];
+      const uniqueCandidateIds = Array.from(new Set(candidateBatchIds.filter(Boolean)));
+      if (uniqueCandidateIds.length > 0) {
+        const docs =
+          typeof store.getPendingClustersByIds === 'function'
+            ? await store.getPendingClustersByIds(uniqueCandidateIds)
+            : await store.getPendingClusters({ status: 'leased', limit: 200 });
+        for (const c of docs) {
+          if (!c || c.status !== 'leased') continue;
+          if (
+            normalizedStatus === 'quota_exhausted' ||
+            normalizedStatus === 'offline' ||
+            !cleanBatchId ||
+            c.leaseBatchId === cleanBatchId
+          ) {
+            idsToRelease.add(c.id);
+          }
         }
       }
     }

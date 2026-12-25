@@ -240,3 +240,191 @@ describe('coldArchiveService', () => {
     expect(plan.skippedUnarchivedEventCount).toBe(1);
   });
 });
+
+describe('createFirestoreStore read-unit optimizations (#103)', () => {
+  it('verifies write-through TTL caches, backup_dates_index zero-scan lifecycle, db.getAll point-gets, .select() metadata projections, and pushed-down indexed queries', async () => {
+    const { createFirestoreStore } = await import('../src/server/storage/firestoreStore.js');
+
+    const docsByCol = new Map();
+    const queryLog = [];
+    const docGetLog = [];
+    const getAllLog = [];
+
+    function colMap(name) {
+      if (!docsByCol.has(name)) docsByCol.set(name, new Map());
+      return docsByCol.get(name);
+    }
+
+    function makeDocRef(colName, id) {
+      return {
+        _col: colName,
+        id,
+        async get() {
+          docGetLog.push(`${colName}/${id}`);
+          const data = colMap(colName).get(id);
+          return { id, exists: data !== undefined, data: () => (data ? structuredClone(data) : undefined) };
+        },
+        async set(data, opts) {
+          const map = colMap(colName);
+          if (opts?.merge && map.has(id)) {
+            map.set(id, { ...map.get(id), ...structuredClone(data) });
+          } else {
+            map.set(id, structuredClone(data));
+          }
+        },
+        async delete() {
+          colMap(colName).delete(id);
+        },
+      };
+    }
+
+    function makeQuery(colName, state = { wheres: [], orderBy: null, limit: null, select: null }) {
+      return {
+        where(field, op, value) {
+          return makeQuery(colName, { ...state, wheres: [...state.wheres, { field, op, value }] });
+        },
+        orderBy(field, dir = 'asc') {
+          return makeQuery(colName, { ...state, orderBy: { field, dir } });
+        },
+        limit(n) {
+          return makeQuery(colName, { ...state, limit: n });
+        },
+        select(...fields) {
+          return makeQuery(colName, { ...state, select: fields });
+        },
+        async get() {
+          queryLog.push({ colName, ...state });
+          let rows = Array.from(colMap(colName).entries()).map(([id, data]) => ({
+            id,
+            data: structuredClone(data),
+          }));
+          for (const w of state.wheres) {
+            rows = rows.filter(({ data }) => {
+              const v = data[w.field];
+              if (w.op === '==') return v === w.value;
+              if (w.op === '>=') return String(v || '') >= String(w.value);
+              if (w.op === 'in') return Array.isArray(w.value) && w.value.includes(v);
+              return true;
+            });
+          }
+          if (state.orderBy) {
+            const { field, dir } = state.orderBy;
+            rows.sort((a, b) => {
+              const cmp = String(a.data[field] || '').localeCompare(String(b.data[field] || ''));
+              return dir === 'desc' ? -cmp : cmp;
+            });
+          }
+          if (state.limit) rows = rows.slice(0, state.limit);
+          const docs = rows.map(({ id, data }) => {
+            let projected = data;
+            if (state.select) {
+              projected = {};
+              for (const f of state.select) {
+                if (data[f] !== undefined) projected[f] = data[f];
+              }
+            }
+            return { id, data: () => structuredClone(projected) };
+          });
+          return { empty: docs.length === 0, docs };
+        },
+      };
+    }
+
+    const mockDb = {
+      collection(colName) {
+        const q = makeQuery(colName);
+        return { ...q, doc: (id) => makeDocRef(colName, id) };
+      },
+      batch() {
+        const ops = [];
+        return {
+          set: (ref, data, opts) => ops.push(() => ref.set(data, opts)),
+          delete: (ref) => ops.push(() => ref.delete()),
+          async commit() {
+            for (const op of ops) await op();
+          },
+        };
+      },
+      async getAll(...refs) {
+        getAllLog.push(refs.map((r) => `${r._col}/${r.id}`));
+        return Promise.all(refs.map((r) => r.get()));
+      },
+    };
+
+    const store = createFirestoreStore({ db: mockDb, auth: { verifyIdToken: async () => ({}) } });
+    await store.ensureSeeded();
+
+    // 1. Write-through TTL cache hits: repeated reads for sources, settings, secrets, filterRules, dedupIndex incur 0 extra Firestore reads
+    const initialReads = docGetLog.length + queryLog.length;
+    await store.getSources();
+    await store.getSettings();
+    await store.getSecrets();
+    await store.getFilterRules();
+    await store.saveDedupIndex({ urls: { 'https://a.com': 1 }, titleHashes: {} });
+    const readsAfterWarm = docGetLog.length + queryLog.length;
+
+    await store.getSources();
+    await store.getSettings();
+    await store.getSecrets();
+    await store.getFilterRules();
+    const dedup = await store.getDedupIndex();
+    expect(dedup.urls['https://a.com']).toBe(1);
+    expect(docGetLog.length + queryLog.length).toBe(readsAfterWarm);
+    expect(readsAfterWarm).toBeGreaterThanOrEqual(initialReads);
+
+    // clearCaches() forces fresh read
+    store.clearCaches();
+    await store.getSettings();
+    expect(docGetLog.length + queryLog.length).toBeGreaterThan(readsAfterWarm);
+
+    // 2. backup_dates_index zero-scan tracking + auto-clear on archived record
+    await store.saveRawBatch({
+      id: 'rb-1',
+      dateKey: '2026-12-23',
+      coldArchived: false,
+      createdAt: '2026-12-23T08:00:00Z',
+      items: [{ rawId: 'r1', title: 'Big raw payload blob' }],
+    });
+    const queryCountBeforePending = queryLog.length;
+    const pending1 = await store.getPendingBackupDates('2026-12-25');
+    expect(pending1).toEqual(['2026-12-23']);
+    // 0 collection scans on raw_batches/events/digests!
+    expect(queryLog.length).toBe(queryCountBeforePending);
+
+    await store.saveColdBackupRecord({ dateKey: '2026-12-23', status: 'archived' });
+    const pending2 = await store.getPendingBackupDates('2026-12-25');
+    expect(pending2).toEqual([]);
+
+    // 3. metadataOnly .select() projections drop heavy items[] blobs
+    const metaBatches = await store.getAllRawBatches({ metadataOnly: true });
+    expect(metaBatches).toHaveLength(1);
+    expect(metaBatches[0].itemCount).toBe(1);
+    expect(metaBatches[0].items).toBeUndefined();
+    const lastMetaQ = queryLog[queryLog.length - 1];
+    expect(Array.isArray(lastMetaQ.select)).toBe(true);
+    expect(lastMetaQ.select).not.toContain('items');
+
+    // 4. getPendingClustersByIds uses db.getAll point-gets
+    await store.savePendingClusters([
+      { id: 'clu-fs-1', status: 'pending', domain: 'tech_ai', createdAt: '2026-12-25T01:00:00Z' },
+    ]);
+    getAllLog.length = 0;
+    const byIds = await store.getPendingClustersByIds(['clu-fs-1', 'clu-missing']);
+    expect(byIds.map((c) => c.id)).toEqual(['clu-fs-1']);
+    expect(getAllLog).toEqual([['pending_clusters/clu-fs-1', 'pending_clusters/clu-missing']]);
+
+    // 5. listEvents pushes down createdAt >= since + tight limit, and getUnpushedBreakingEvents uses composite (breakingPushed, isBreaking)
+    queryLog.length = 0;
+    await store.listEvents({ since: '2026-12-24T00:00:00Z', limit: 20 });
+    expect(queryLog[0].wheres).toEqual([{ field: 'createdAt', op: '>=', value: '2026-12-24T00:00:00Z' }]);
+    expect(queryLog[0].limit).toBe(100);
+
+    queryLog.length = 0;
+    await store.getUnpushedBreakingEvents(8.5);
+    expect(queryLog[0].wheres).toEqual([
+      { field: 'breakingPushed', op: '==', value: false },
+      { field: 'isBreaking', op: '==', value: true },
+    ]);
+    expect(queryLog[0].limit).toBe(50);
+  });
+});

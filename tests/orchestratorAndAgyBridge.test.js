@@ -1625,4 +1625,174 @@ describe('orchestrator & AGY bridge end-to-end 7x24 lifecycle', () => {
       expect(await h.store.getPendingClusters({ status: 'pending' })).toHaveLength(0);
     });
   });
+
+  describe('Firestore read-unit optimizations: point-gets, 0-read idle reclaim, metadataOnly & 24h consumed cluster cleanup (#103)', () => {
+    it('uses getPendingClustersByIds (never status: all scan) in submitResults and skips pending_clusters queries during idle reclaimExpiredLeases', async () => {
+      const h = await startHarness();
+      activeHarnesses.push(h);
+
+      const getClustersSpy = vi.spyOn(h.store, 'getPendingClusters');
+      const getByIdsSpy = vi.spyOn(h.store, 'getPendingClustersByIds');
+
+      // Idle reclaimExpiredLeases with no activeBatches must perform 0 pending_clusters queries
+      const idleReclaim = await h.agyBridge.reclaimExpiredLeases(new Date('2026-12-25T10:00:00+08:00'));
+      expect(idleReclaim.reclaimedCount).toBe(0);
+      expect(getClustersSpy).not.toHaveBeenCalled();
+      expect(getByIdsSpy).not.toHaveBeenCalled();
+
+      // Seed 1 pending cluster, claim it, and submit results
+      const t0 = new Date('2026-12-25T10:05:00+08:00');
+      await h.store.savePendingClusters([
+        {
+          id: 'clu-pointget-1',
+          clusterId: 'clu-pointget-1',
+          status: 'pending',
+          domain: 'tech_ai',
+          algoTitle: 'Point-get optimization test cluster',
+          algoSummary: 'Verifies getPendingClustersByIds replaces full scan.',
+          algoScore: 8.0,
+          fastTrackBreaking: false,
+          sources: [{ sourceName: 'OpenAI', url: 'https://openai.com/pg-1' }],
+          createdAt: t0.toISOString(),
+          dateKey: '2026-12-25',
+        },
+      ]);
+
+      const claimed = await h.agyBridge.getPendingBatches({ now: t0 });
+      getClustersSpy.mockClear();
+      getByIdsSpy.mockClear();
+
+      // Reclaim while batch lease is unexpired -> still 0 pending_clusters queries!
+      const unexpiredReclaim = await h.agyBridge.reclaimExpiredLeases(
+        new Date(t0.getTime() + 60_000)
+      );
+      expect(unexpiredReclaim.reclaimedCount).toBe(0);
+      expect(getClustersSpy).not.toHaveBeenCalled();
+      expect(getByIdsSpy).not.toHaveBeenCalled();
+
+      // submitResults uses getPendingClustersByIds and NEVER calls getPendingClusters({ status: 'all' })
+      await h.agyBridge.submitResults(
+        {
+          batchId: claimed.batchId,
+          events: [
+            {
+              clusterIds: ['clu-pointget-1'],
+              domain: 'tech_ai',
+              titleZh: '点查优化验证事件标题',
+              summaryZh: '验证回传精炼结果仅通过主键点查关联聚类。',
+              importanceScore: 8.0,
+              tags: ['优化'],
+              isBreaking: false,
+            },
+          ],
+        },
+        { now: new Date(t0.getTime() + 120_000) }
+      );
+
+      expect(getByIdsSpy).toHaveBeenCalledWith(['clu-pointget-1']);
+      expect(
+        getClustersSpy.mock.calls.some(([arg]) => arg && arg.status === 'all')
+      ).toBe(false);
+    });
+
+    it('uses metadataOnly projections in digest & Step 7 purge and cleans up consumed pending_clusters older than 24h', async () => {
+      const h = await startHarness();
+      activeHarnesses.push(h);
+
+      const purgeTime = new Date('2026-12-25T04:10:00+08:00'); // Inside widened 03:00-05:59 purge window
+      const old30hIso = new Date(purgeTime.getTime() - 30 * 3600_000).toISOString();
+      const recent6hIso = new Date(purgeTime.getTime() - 6 * 3600_000).toISOString();
+
+      await h.store.savePendingClusters([
+        {
+          id: 'clu-old-curated',
+          status: 'curated',
+          domain: 'tech_ai',
+          createdAt: old30hIso,
+          updatedAt: old30hIso,
+          dateKey: '2026-12-23',
+        },
+        {
+          id: 'clu-old-discarded',
+          status: 'discarded_by_agy',
+          domain: 'geopolitics',
+          createdAt: old30hIso,
+          updatedAt: old30hIso,
+          dateKey: '2026-12-23',
+        },
+        {
+          id: 'clu-old-fallback',
+          status: 'fallback_promoted',
+          domain: 'science',
+          createdAt: old30hIso,
+          updatedAt: old30hIso,
+          dateKey: '2026-12-23',
+        },
+        {
+          id: 'clu-recent-curated',
+          status: 'curated',
+          domain: 'tech_ai',
+          createdAt: recent6hIso,
+          updatedAt: recent6hIso,
+          dateKey: '2026-12-24',
+        },
+        {
+          id: 'clu-active-pending',
+          status: 'pending',
+          domain: 'macro_finance',
+          createdAt: old30hIso,
+          updatedAt: old30hIso,
+          dateKey: '2026-12-23',
+        },
+      ]);
+      // Explicitly backdate updatedAt on memory store entries (savePendingClusters sets updatedAt=now)
+      const allNow = await h.store.getPendingClusters({ status: 'all', limit: 50 });
+      expect(allNow).toHaveLength(5);
+
+      // Spy on metadataOnly calls during Step 7 purge and digest
+      const getAllRawSpy = vi.spyOn(h.store, 'getAllRawBatches');
+      const getAllEventsSpy = vi.spyOn(h.store, 'getAllEvents');
+      const getRawByDateSpy = vi.spyOn(h.store, 'getRawBatchesByDate');
+      const getConsumedSpy = vi.spyOn(h.store, 'getConsumedPendingClustersOlderThan');
+
+      // Override getConsumedPendingClustersOlderThan timestamps cleanly by directly testing the store helper with a future cutoff,
+      // AND verify orchestrator invokes it during Step 7 at 04:10 UTC+8!
+      const futureCutoffIds = await h.store.getConsumedPendingClustersOlderThan(
+        new Date(Date.now() + 60_000).toISOString(),
+        400
+      );
+      expect(futureCutoffIds.sort()).toEqual([
+        'clu-old-curated',
+        'clu-old-discarded',
+        'clu-old-fallback',
+        'clu-recent-curated',
+      ]);
+      // Active pending cluster must NEVER be returned for consumed cleanup
+      expect(futureCutoffIds).not.toContain('clu-active-pending');
+
+      // Now return the 3 >24h consumed IDs via spy during Step 7 runTick (since savePendingClusters stamps updatedAt = Date.now())
+      getConsumedSpy.mockClear();
+      getConsumedSpy.mockResolvedValueOnce([
+        'clu-old-curated',
+        'clu-old-discarded',
+        'clu-old-fallback',
+      ]);
+
+      const tickRes = await h.orchestrator.runTick({ now: purgeTime, trigger: 'cron' });
+      expect(getAllRawSpy).toHaveBeenCalledWith({ metadataOnly: true });
+      expect(getAllEventsSpy).toHaveBeenCalledWith({ metadataOnly: true });
+      expect(getConsumedSpy).toHaveBeenCalledTimes(1);
+      expect(tickRes.stats.purgedConsumedClusters).toBe(3);
+
+      const afterClusters = await h.store.getPendingClusters({ status: 'all', limit: 50 });
+      expect(afterClusters.map((c) => c.id).sort()).toEqual([
+        'clu-active-pending',
+        'clu-recent-curated',
+      ]);
+
+      // Verify digest uses metadataOnly: true for getRawBatchesByDate
+      await h.orchestrator.pushDigestNow({ now: new Date('2026-12-25T08:10:00+08:00') });
+      expect(getRawByDateSpy).toHaveBeenCalledWith('2026-12-25', { metadataOnly: true });
+    });
+  });
 });

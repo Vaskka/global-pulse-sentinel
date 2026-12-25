@@ -421,6 +421,13 @@ export function createApp({
     });
   });
 
+  const GOOGLE_CLIENT_ID_CACHE_TTL_MS = 5 * 60 * 1000;
+  let googleClientIdCache = null; // { value: string, expiresAt: number }
+
+  function clearGoogleClientIdCache() {
+    googleClientIdCache = null;
+  }
+
   app.get(
     '/api/firebase-config',
     asyncRoute(async (_req, res) => {
@@ -438,19 +445,34 @@ export function createApp({
       let googleClientId =
         process.env.GOOGLE_CLIENT_ID || process.env.VITE_GOOGLE_CLIENT_ID || '';
       if (!googleClientId) {
-        try {
-          const settings = await store.getSettings();
-          googleClientId = settings?.googleClientId || '';
-        } catch {
-          // Non-fatal if store isn't reachable before auth
-        }
-      }
-      if (!googleClientId) {
-        try {
-          const secrets = await store.getSecrets();
-          googleClientId = secrets?.googleClientId || '';
-        } catch {
-          // Non-fatal if store isn't reachable before auth
+        if (googleClientIdCache && Date.now() < googleClientIdCache.expiresAt) {
+          googleClientId = googleClientIdCache.value;
+        } else {
+          let resolved = '';
+          let readSucceeded = false;
+          try {
+            const settings = await store.getSettings();
+            resolved = settings?.googleClientId || '';
+            readSucceeded = true;
+          } catch {
+            // Non-fatal if store isn't reachable before auth
+          }
+          if (!resolved) {
+            try {
+              const secrets = await store.getSecrets();
+              resolved = secrets?.googleClientId || '';
+              readSucceeded = true;
+            } catch {
+              // Non-fatal if store isn't reachable before auth
+            }
+          }
+          googleClientId = resolved;
+          if (readSucceeded) {
+            googleClientIdCache = {
+              value: resolved,
+              expiresAt: Date.now() + GOOGLE_CLIENT_ID_CACHE_TTL_MS,
+            };
+          }
         }
       }
 
@@ -1034,6 +1056,7 @@ export function createApp({
       }
 
       const settings = await store.saveSettings(patch);
+      clearGoogleClientIdCache();
       res.json({ ok: true, settings });
     })
   );
@@ -1123,6 +1146,7 @@ export function createApp({
       }
 
       const updated = await store.saveSecrets(patch);
+      clearGoogleClientIdCache();
       const masked = buildMaskedSecretsResponse(updated);
       return res.json({
         ok: true,
@@ -1474,6 +1498,14 @@ export function createApp({
 
   // Express error handler
   app.use((err, _req, res, _next) => {
+    if (err?.code === 8 || /RESOURCE_EXHAUSTED/i.test(String(err?.message || ''))) {
+      console.error('[server] Firestore quota exhausted:', err?.message || err);
+      return res.status(503).json({
+        ok: false,
+        code: 'QUOTA_EXHAUSTED',
+        error: '数据库每日免费读取额度已用尽，将于太平洋时间 00:00（北京时间 16:00）自动重置。',
+      });
+    }
     const status = Number(err?.statusCode || err?.status || 500);
     const message =
       err?.type === 'entity.parse.failed'
@@ -1482,7 +1514,7 @@ export function createApp({
     if (status >= 500) {
       console.error('[server] Error:', err);
     }
-    res.status(status).json({ error: message });
+    return res.status(status).json({ error: message });
   });
 
   return app;

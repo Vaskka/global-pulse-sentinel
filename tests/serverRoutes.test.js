@@ -716,4 +716,122 @@ describe('server HTTP routes, auth boundaries, secret masking, and cold backup r
       expect(fetchSpy).toHaveBeenCalledTimes(2);
     });
   });
+
+  describe('Firestore quota optimizations: 503 QUOTA_EXHAUSTED handler & /api/firebase-config googleClientId cache (#103)', () => {
+    it('returns HTTP 503 QUOTA_EXHAUSTED JSON when Firestore throws code=8 or RESOURCE_EXHAUSTED error', async () => {
+      const quotaStore = createMemoryStore();
+      await quotaStore.ensureSeeded();
+      let mode = 'code8';
+      quotaStore.listEvents = async () => {
+        if (mode === 'code8') {
+          const err = new Error('8 RESOURCE_EXHAUSTED: Quota exceeded.');
+          err.code = 8;
+          throw err;
+        }
+        throw new Error('upstream RESOURCE_EXHAUSTED daily read limit');
+      };
+
+      const app = createApp({
+        store: quotaStore,
+        verifyIdTokenImpl: async () => ({ uid: 'u1', email: OWNER_EMAIL, email_verified: true }),
+        ownerEmail: OWNER_EMAIL,
+      });
+      const srv = http.createServer(app);
+      await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+      const url = `http://127.0.0.1:${srv.address().port}`;
+
+      try {
+        const res1 = await fetch(`${url}/api/admin/events`, {
+          headers: { Authorization: 'Bearer owner-ok' },
+        });
+        expect(res1.status).toBe(503);
+        const body1 = await res1.json();
+        expect(body1).toEqual({
+          ok: false,
+          code: 'QUOTA_EXHAUSTED',
+          error: '数据库每日免费读取额度已用尽，将于太平洋时间 00:00（北京时间 16:00）自动重置。',
+        });
+
+        mode = 'message_only';
+        const res2 = await fetch(`${url}/api/admin/events`, {
+          headers: { Authorization: 'Bearer owner-ok' },
+        });
+        expect(res2.status).toBe(503);
+        expect((await res2.json()).code).toBe('QUOTA_EXHAUSTED');
+      } finally {
+        await new Promise((resolve) => srv.close(resolve));
+      }
+    });
+
+    it('caches googleClientId in GET /api/firebase-config and invalidates on PUT /api/admin/settings and /api/admin/secrets', async () => {
+      const cfgStore = createMemoryStore();
+      await cfgStore.ensureSeeded();
+      await cfgStore.saveSettings({ googleClientId: 'client-id-v1.apps.googleusercontent.com' });
+
+      const getSettingsSpy = vi.spyOn(cfgStore, 'getSettings');
+      const getSecretsSpy = vi.spyOn(cfgStore, 'getSecrets');
+
+      const app = createApp({
+        store: cfgStore,
+        firebaseConfig: {
+          apiKey: 'AIzaTestKey',
+          authDomain: 'demo.firebaseapp.com',
+          projectId: 'demo-proj',
+          appId: '1:123:web:abc',
+          firestoreDatabaseId: 'global-pulse-db',
+        },
+        verifyIdTokenImpl: async () => ({ uid: 'u1', email: OWNER_EMAIL, email_verified: true }),
+        ownerEmail: OWNER_EMAIL,
+      });
+      const srv = http.createServer(app);
+      await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+      const url = `http://127.0.0.1:${srv.address().port}`;
+
+      try {
+        // First hit populates cache
+        const r1 = await fetch(`${url}/api/firebase-config`);
+        expect(r1.status).toBe(200);
+        expect((await r1.json()).googleClientId).toBe('client-id-v1.apps.googleusercontent.com');
+        const settingsReadsAfter1 = getSettingsSpy.mock.calls.length;
+        const secretsReadsAfter1 = getSecretsSpy.mock.calls.length;
+
+        // Second & third hits serve from 5m TTL cache with ZERO store reads
+        const r2 = await fetch(`${url}/api/firebase-config`);
+        expect((await r2.json()).googleClientId).toBe('client-id-v1.apps.googleusercontent.com');
+        const r3 = await fetch(`${url}/api/firebase-config`);
+        expect((await r3.json()).googleClientId).toBe('client-id-v1.apps.googleusercontent.com');
+        expect(getSettingsSpy.mock.calls.length).toBe(settingsReadsAfter1);
+        expect(getSecretsSpy.mock.calls.length).toBe(secretsReadsAfter1);
+
+        // Updating via PUT /api/admin/settings immediately invalidates cache
+        const putSet = await fetch(`${url}/api/admin/settings`, {
+          method: 'PUT',
+          headers: { Authorization: 'Bearer owner-ok', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ googleClientId: 'client-id-v2.apps.googleusercontent.com' }),
+        });
+        expect(putSet.status).toBe(200);
+        const r4 = await fetch(`${url}/api/firebase-config`);
+        expect((await r4.json()).googleClientId).toBe('client-id-v2.apps.googleusercontent.com');
+
+        // Updating via PUT /api/admin/secrets immediately invalidates cache
+        const putSec = await fetch(`${url}/api/admin/secrets`, {
+          method: 'PUT',
+          headers: { Authorization: 'Bearer owner-ok', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ googleClientId: 'client-id-v3.apps.googleusercontent.com' }),
+        });
+        expect(putSec.status).toBe(200);
+        // Clear settings googleClientId so secrets fallback is exercised or verify invalidation
+        await cfgStore.saveSettings({ googleClientId: '' });
+        await fetch(`${url}/api/admin/secrets`, {
+          method: 'PUT',
+          headers: { Authorization: 'Bearer owner-ok', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ googleClientId: 'client-id-v3.apps.googleusercontent.com' }),
+        });
+        const r5 = await fetch(`${url}/api/firebase-config`);
+        expect((await r5.json()).googleClientId).toBe('client-id-v3.apps.googleusercontent.com');
+      } finally {
+        await new Promise((resolve) => srv.close(resolve));
+      }
+    });
+  });
 });
