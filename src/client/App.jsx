@@ -662,6 +662,7 @@ export default function App() {
             digests={digests}
             loading={loadingData}
             error={digestsError}
+            breakingThreshold={breakingThreshold}
             onRepushDigest={handleRepushDigest}
             onGenerateNow={handlePushDigestNow}
             generatingDigest={runningDigest}

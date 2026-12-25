@@ -433,6 +433,58 @@ function sortPendingClusters(clusters) {
   });
 }
 
+function resolveStoreEventDateKey(ev, timeZone = 'Asia/Shanghai') {
+  const rawDateKey =
+    typeof ev?.dateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(ev.dateKey.trim())
+      ? ev.dateKey.trim()
+      : '';
+  const pubMs = toMs(ev?.publishedAt);
+  const pubKey = pubMs > 0 ? getZonedParts(new Date(pubMs), timeZone).dateKey : '';
+  if (pubKey && (!rawDateKey || pubKey === rawDateKey || ev?.publishedAt !== ev?.createdAt)) {
+    return pubKey;
+  }
+  if (rawDateKey) return rawDateKey;
+  const createdMs = toMs(ev?.createdAt);
+  if (createdMs > 0) {
+    return getZonedParts(new Date(createdMs), timeZone).dateKey;
+  }
+  return '0000-00-00';
+}
+
+function compareDigestsChronologicallyDesc(a, b, timeZone = 'Asia/Shanghai') {
+  const resolveDate = (d) => {
+    if (typeof d?.dateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d.dateKey.trim())) {
+      return d.dateKey.trim();
+    }
+    const m = String(d?.periodKey || d?.id || '')
+      .trim()
+      .match(/^(\d{4}-\d{2}-\d{2})/);
+    if (m?.[1]) return m[1];
+    const ms = toMs(d?.createdAt);
+    return ms > 0 ? getZonedParts(new Date(ms), timeZone).dateKey : '0000-00-00';
+  };
+  const resolveSlotRank = (d) => {
+    const slot = String(d?.slot || '').trim().toLowerCase();
+    if (slot === 'evening') return 2;
+    if (slot === 'morning') return 1;
+    const m = String(d?.periodKey || d?.id || '')
+      .trim()
+      .match(/-(morning|evening)$/i);
+    if (m?.[1]?.toLowerCase() === 'evening') return 2;
+    if (m?.[1]?.toLowerCase() === 'morning') return 1;
+    return 0;
+  };
+
+  const dateA = resolveDate(a);
+  const dateB = resolveDate(b);
+  if (dateA !== dateB) return dateB.localeCompare(dateA);
+
+  const slotDiff = resolveSlotRank(b) - resolveSlotRank(a);
+  if (slotDiff !== 0) return slotDiff;
+
+  return toMs(b?.createdAt) - toMs(a?.createdAt);
+}
+
 function filterAndSortEvents(events, filters = {}) {
   let list = [...events];
 
@@ -503,15 +555,38 @@ function filterAndSortEvents(events, filters = {}) {
 
   if (filters.sort === 'score') {
     list.sort((a, b) => {
-      const scoreDiff = Number(b.importanceScore ?? 0) - Number(a.importanceScore ?? 0);
+      const scoreDiff =
+        Number(b.importanceScore ?? b.algoScore ?? 0) -
+        Number(a.importanceScore ?? a.algoScore ?? 0);
       if (scoreDiff !== 0) return scoreDiff;
       return toMs(b.createdAt) - toMs(a.createdAt);
     });
-  } else {
+  } else if (filters.sort === 'time' || filters.sort === 'createdAt') {
     list.sort((a, b) => {
       const timeDiff = toMs(b.createdAt) - toMs(a.createdAt);
       if (timeDiff !== 0) return timeDiff;
-      return Number(b.importanceScore ?? 0) - Number(a.importanceScore ?? 0);
+      return (
+        Number(b.importanceScore ?? b.algoScore ?? 0) -
+        Number(a.importanceScore ?? a.algoScore ?? 0)
+      );
+    });
+  } else {
+    // Default editorial order: Date (Asia/Shanghai YYYY-MM-DD) desc -> Score desc -> Timestamp desc
+    list.sort((a, b) => {
+      const dateA = resolveStoreEventDateKey(a);
+      const dateB = resolveStoreEventDateKey(b);
+      if (dateA !== dateB) return dateB.localeCompare(dateA);
+
+      const scoreDiff =
+        Number(b.importanceScore ?? b.algoScore ?? 0) -
+        Number(a.importanceScore ?? a.algoScore ?? 0);
+      if (scoreDiff !== 0) return scoreDiff;
+
+      const timeA = toMs(a.publishedAt) || toMs(a.createdAt);
+      const timeB = toMs(b.publishedAt) || toMs(b.createdAt);
+      if (timeB !== timeA) return timeB - timeA;
+
+      return String(a.id || '').localeCompare(String(b.id || ''));
     });
   }
 
@@ -1119,7 +1194,7 @@ export function createMemoryStore(options = {}) {
 
     async listDigests(limit = 30) {
       return Array.from(collections[COLLECTIONS.DIGESTS].values())
-        .sort((a, b) => toMs(b.createdAt) - toMs(a.createdAt))
+        .sort((a, b) => compareDigestsChronologicallyDesc(a, b))
         .slice(0, Math.max(1, Number(limit || 30)))
         .map(clone);
     },
@@ -2117,7 +2192,9 @@ export function createFirestoreStore(options = {}) {
         .orderBy('createdAt', 'desc')
         .limit(Math.max(1, Number(limit || 30)))
         .get();
-      return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      return snap.docs
+        .map((d) => ({ id: d.id, ...d.data() }))
+        .sort((a, b) => compareDigestsChronologicallyDesc(a, b));
     },
 
     async getDigestsByDate(dateKey) {
