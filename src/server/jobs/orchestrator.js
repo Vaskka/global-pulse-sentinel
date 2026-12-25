@@ -40,6 +40,14 @@ function toMs(value) {
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
+export function getAgySilenceMs(agyHealth, nowMs = Date.now()) {
+  const lastActivityMs = Math.max(
+    toMs(agyHealth?.lastHeartbeatAt),
+    toMs(agyHealth?.lastSuccessAt)
+  );
+  return lastActivityMs > 0 ? Math.max(0, nowMs - lastActivityMs) : Infinity;
+}
+
 function isAgyChineseEvent(ev) {
   return Boolean(ev && ev.curatedBy === 'agy' && hasChineseText(ev.titleZh || ''));
 }
@@ -584,8 +592,17 @@ export function createOrchestrator({
         };
       }
 
+      const heartbeatTimeoutMs =
+        Number(settings.agyHeartbeatTimeoutMinutes ?? 75) * 60 * 1000;
+      const agyHeartbeatStale =
+        getAgySilenceMs(agyHealth, nowDate.getTime()) >= heartbeatTimeoutMs;
+
       let fallbackPromotedCount = 0;
-      if (!forceIgnoreWait && remainingPending.length > 0) {
+      if (
+        !forceIgnoreWait &&
+        remainingPending.length > 0 &&
+        (agyHealth.status !== 'healthy' || agyHeartbeatStale)
+      ) {
         const promoted = await bridge.promotePendingToAlgoFallback({
           clusters: remainingPending,
           now: nowDate,
@@ -677,6 +694,7 @@ export function createOrchestrator({
       watchdogTriggered: false,
       watchdogAlertSent: false,
       fallbackPromotedCount: 0,
+      staleTailArchivedCount: 0,
       breakingPushedCount: 0,
       breakingDeferredCount: 0,
       digestDispatched: false,
@@ -867,25 +885,34 @@ export function createOrchestrator({
 
       const shouldSkipWatchdog = Boolean(skipWatchdog || trigger === 'worker_catchup');
       if (!quiet && !shouldSkipWatchdog) {
-        const pendingClusters = await store.getPendingClusters({ status: 'pending', limit: 100 });
+        const pendingClusters = await store.getPendingClusters({ status: 'pending', limit: 300 });
         if (pendingClusters.length > 0) {
           const breakingDelayMs =
             Number(settings.breakingFallbackDelayMinutes ?? 20) * 60 * 1000;
           const heartbeatTimeoutMs =
             Number(settings.agyHeartbeatTimeoutMinutes ?? 75) * 60 * 1000;
-
-          const agedBreaking = pendingClusters.filter(
-            (c) =>
-              (Boolean(c.fastTrackBreaking) || Number(c.algoScore ?? 0) >= breakingThreshold) &&
-              nowMs - toMs(c.createdAt) >= breakingDelayMs
-          );
-          const agedNormal = pendingClusters.filter(
-            (c) => nowMs - toMs(c.createdAt) >= heartbeatTimeoutMs
-          );
-          const pastDigestDeadline = Boolean(
-            activeSlot && !existingSlotDigest && minutesSinceSlotStart >= 5
-          );
+          const agySilentMs = getAgySilenceMs(agyHealth, nowMs);
+          const agyHeartbeatStale = agySilentMs >= heartbeatTimeoutMs;
+          const agyBreakingStale = agySilentMs >= breakingDelayMs;
           const alreadyQuotaExhausted = agyHealth.status === 'quota_exhausted';
+
+          const agedBreaking = agyBreakingStale
+            ? pendingClusters.filter(
+                (c) =>
+                  (Boolean(c.fastTrackBreaking) ||
+                    Number(c.algoScore ?? 0) >= breakingThreshold) &&
+                  nowMs - toMs(c.createdAt) >= breakingDelayMs
+              )
+            : [];
+          const agedNormal = agyHeartbeatStale
+            ? pendingClusters.filter((c) => nowMs - toMs(c.createdAt) >= heartbeatTimeoutMs)
+            : [];
+          const pastDigestDeadline = Boolean(
+            activeSlot &&
+              !existingSlotDigest &&
+              minutesSinceSlotStart >= 5 &&
+              (agyHeartbeatStale || alreadyQuotaExhausted)
+          );
 
           if (
             agedBreaking.length > 0 ||
@@ -911,7 +938,7 @@ export function createOrchestrator({
                 agyHealth.status === 'quota_exhausted' ? 'quota_exhausted' : 'offline';
               const alertMessage =
                 reason === 'agy_heartbeat_timeout'
-                  ? `待研判集群已等待超过 ${settings.agyHeartbeatTimeoutMinutes ?? 75} 分钟，AGY 订阅额度可能已触顶或分析端离线，系统已自动切换纯算法双语兜底。`
+                  ? `AGY 分析端已静默超过 ${settings.agyHeartbeatTimeoutMinutes ?? 75} 分钟且仍有 ${pendingClusters.length} 个待研判集群等待处理（AGY 订阅额度可能已触顶或分析端离线），系统已自动切换纯算法双语兜底。`
                   : reason === 'digest_fallback_deadline'
                     ? `临近定时简报兜底截止时间仍有 ${pendingClusters.length} 个待研判集群未回传，已自动启用纯算法兜底保障准点发报。`
                     : `高分突发集群已等待超过 ${settings.breakingFallbackDelayMinutes ?? 20} 分钟，已触发快速算法兜底以保障突发即时送达。`;
@@ -952,6 +979,25 @@ export function createOrchestrator({
               reason,
             });
             summary.fallbackPromotedCount += promoted.promotedCount;
+          }
+
+          // Silent stale low-score tail cleanup (no Feishu alert, no status change)
+          if (!summary.watchdogTriggered) {
+            const staleTailCutoffMs = 6 * 60 * 60 * 1000;
+            const staleLowScoreTail = pendingClusters.filter(
+              (c) =>
+                !c.fastTrackBreaking &&
+                Number(c.algoScore ?? 0) < 7.0 &&
+                nowMs - toMs(c.createdAt) >= staleTailCutoffMs
+            );
+            if (staleLowScoreTail.length > 0) {
+              const archived = await bridge.promotePendingToAlgoFallback({
+                clusters: staleLowScoreTail,
+                now: nowDate,
+                reason: 'stale_low_score_tail',
+              });
+              summary.staleTailArchivedCount = archived.promotedCount || 0;
+            }
           }
         }
       }

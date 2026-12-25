@@ -2,7 +2,7 @@ import http from 'node:http';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createMemoryStore } from '../src/server/storage/firestoreStore.js';
 import { createAgyBridge } from '../src/server/worker/agyBridge.js';
-import { createOrchestrator } from '../src/server/jobs/orchestrator.js';
+import { createOrchestrator, getAgySilenceMs } from '../src/server/jobs/orchestrator.js';
 import { createApp } from '../server.js';
 
 async function startHarness({ fetchDueSourcesImpl } = {}) {
@@ -1419,6 +1419,210 @@ describe('orchestrator & AGY bridge end-to-end 7x24 lifecycle', () => {
       expect(dupRes.dispatched).toBe(false);
       expect(dupRes.reason).toBe('already_sent');
       expect(h2.sentCards.filter((c) => c.card?.header?.template === 'indigo')).toHaveLength(1);
+    });
+  });
+
+  describe('AGY Watchdog silence gating & silent 6h stale low-score tail cleanup (#97)', () => {
+    it('computes getAgySilenceMs using latest of lastHeartbeatAt / lastSuccessAt and returns Infinity when never checked in', () => {
+      const nowMs = Date.parse('2026-12-25T09:39:00+08:00');
+      expect(getAgySilenceMs({}, nowMs)).toBe(Infinity);
+      expect(getAgySilenceMs({ lastHeartbeatAt: null, lastSuccessAt: null }, nowMs)).toBe(Infinity);
+
+      // 35 minutes since lastSuccessAt (09:04), 36 minutes since lastHeartbeatAt (09:03) -> 35m
+      const silenceMs = getAgySilenceMs(
+        {
+          lastHeartbeatAt: '2026-12-25T09:03:00+08:00',
+          lastSuccessAt: '2026-12-25T09:04:00+08:00',
+        },
+        nowMs
+      );
+      expect(silenceMs).toBe(35 * 60_000);
+
+      // Future timestamp (clock skew) clamps cleanly to 0
+      expect(
+        getAgySilenceMs({ lastHeartbeatAt: '2026-12-25T09:45:00+08:00' }, nowMs)
+      ).toBe(0);
+    });
+
+    it('suppresses false-positive watchdog alerts when AGY checked in 35m ago despite >95m leftover clusters, and silently archives >=6h <7.0 low-score tail only', async () => {
+      const h = await startHarness();
+      activeHarnesses.push(h);
+
+      await h.store.saveSettings({ agyHeartbeatTimeoutMinutes: 95 });
+      await h.store.saveAgyHealth({
+        status: 'healthy',
+        lastHeartbeatAt: '2026-12-25T09:03:00+08:00',
+        lastSuccessAt: '2026-12-25T09:04:00+08:00',
+      });
+
+      await h.store.savePendingClusters([
+        {
+          id: 'clu-leftover-2h39m-low',
+          clusterId: 'clu-leftover-2h39m-low',
+          status: 'pending',
+          domain: 'tech_ai',
+          algoTitle: 'Routine low-score cluster waiting 2h39m',
+          algoSummary: 'Low-score leftover from 07:00 (< 6h old).',
+          algoScore: 6.2,
+          fastTrackBreaking: false,
+          sources: [{ sourceName: 'TechCrunch', url: 'https://techcrunch.com/l1' }],
+          createdAt: '2026-12-25T07:00:00+08:00',
+          dateKey: '2026-12-25',
+        },
+        {
+          id: 'clu-stale-tail-6h39m-low',
+          clusterId: 'clu-stale-tail-6h39m-low',
+          status: 'pending',
+          domain: 'geopolitics',
+          algoTitle: 'Very old low-score overnight cluster (>6h)',
+          algoSummary: 'Low-score tail from 03:00 (>= 6h old) eligible for silent cleanup.',
+          algoScore: 5.8,
+          fastTrackBreaking: false,
+          sources: [{ sourceName: 'BBC', url: 'https://bbc.co.uk/stale-tail' }],
+          createdAt: '2026-12-25T03:00:00+08:00',
+          dateKey: '2026-12-25',
+        },
+        {
+          id: 'clu-old-high-score-7h',
+          clusterId: 'clu-old-high-score-7h',
+          status: 'pending',
+          domain: 'science',
+          algoTitle: 'Old high-score science cluster (>=7.0, must NOT be tail-swept)',
+          algoSummary: 'High score >= 7.0 stays pending for AGY.',
+          algoScore: 7.5,
+          fastTrackBreaking: false,
+          sources: [{ sourceName: 'Nature', url: 'https://nature.com/high-old' }],
+          createdAt: '2026-12-25T02:00:00+08:00',
+          dateKey: '2026-12-25',
+        },
+      ]);
+
+      // Run cron tick at 09:39 UTC+8 (only 35m after AGY's 09:04 success, well under 95m threshold!)
+      const res = await h.orchestrator.runTick({
+        now: new Date('2026-12-25T09:39:00+08:00'),
+        trigger: 'cron',
+      });
+
+      expect(res.stats.watchdogTriggered).toBe(false);
+      expect(res.stats.watchdogAlertSent).toBe(false);
+      expect(res.stats.staleTailArchivedCount).toBe(1);
+
+      // ZERO orange Feishu alerts & AGY stays healthy
+      expect(h.sentCards.filter((c) => c.card?.header?.template === 'orange')).toHaveLength(0);
+      expect((await h.store.getAgyHealth()).status).toBe('healthy');
+
+      // Only the >=6h <7.0 cluster was silently archived with fallbackReason 'stale_low_score_tail'
+      const remainingPending = await h.store.getPendingClusters({ status: 'pending' });
+      expect(remainingPending.map((c) => c.id).sort()).toEqual([
+        'clu-leftover-2h39m-low',
+        'clu-old-high-score-7h',
+      ]);
+      const archivedEvents = await h.store.listEvents({ limit: 10 });
+      const tailEvent = archivedEvents.find((e) => e.fallbackReason === 'stale_low_score_tail');
+      expect(tailEvent).toBeDefined();
+      expect(tailEvent.curatedBy).toBe('algo_fallback');
+    });
+
+    it('preserves fresh pending clusters for healthy active AGY during 08:06 digest dispatch without false offline alerts', async () => {
+      const h = await startHarness();
+      activeHarnesses.push(h);
+
+      await h.store.saveSettings({ agyHeartbeatTimeoutMinutes: 95 });
+      await h.store.saveAgyHealth({
+        status: 'healthy',
+        lastHeartbeatAt: '2026-12-25T08:01:00+08:00',
+        lastSuccessAt: '2026-12-25T08:01:30+08:00',
+      });
+
+      await h.store.upsertEvents([
+        {
+          id: 'evt-morning-zh-ready',
+          domain: 'macro_finance',
+          titleZh: '央行年末流动性投放维持充裕',
+          summaryZh: '隔夜资金利率平稳运行。',
+          importanceScore: 8.1,
+          curatedBy: 'agy',
+          isBreaking: false,
+          breakingPushed: true,
+          sources: [{ sourceName: 'Reuters', url: 'https://reuters.com/m1' }],
+          createdAt: '2026-12-25T07:50:00+08:00',
+          publishedAt: '2026-12-25T07:50:00+08:00',
+          dateKey: '2026-12-25',
+        },
+      ]);
+
+      await h.store.savePendingClusters([
+        {
+          id: 'clu-fresh-0802',
+          clusterId: 'clu-fresh-0802',
+          status: 'pending',
+          domain: 'tech_ai',
+          algoTitle: 'Fresh cluster ingested at 08:02 for next AGY run',
+          algoSummary: 'Must NOT be stolen by algo_fallback while AGY is healthy & active.',
+          algoScore: 7.4,
+          fastTrackBreaking: false,
+          sources: [{ sourceName: 'OpenAI', url: 'https://openai.com/fresh-0802' }],
+          createdAt: '2026-12-25T08:02:00+08:00',
+          dateKey: '2026-12-25',
+        },
+      ]);
+
+      const res = await h.orchestrator.runTick({
+        now: new Date('2026-12-25T08:06:00+08:00'),
+        trigger: 'cron',
+      });
+
+      expect(res.stats.digestDispatched).toBe(true);
+      expect(res.stats.watchdogTriggered).toBe(false);
+      expect(h.sentCards.filter((c) => c.card?.header?.template === 'indigo')).toHaveLength(1);
+      expect(h.sentCards.filter((c) => c.card?.header?.template === 'orange')).toHaveLength(0);
+      expect((await h.store.getAgyHealth()).status).toBe('healthy');
+
+      // Fresh pending cluster remains untouched for AGY!
+      const stillPending = await h.store.getPendingClusters({ status: 'pending' });
+      expect(stillPending.map((c) => c.id)).toEqual(['clu-fresh-0802']);
+    });
+
+    it('still triggers orange watchdog alert once and promotes pending clusters when AGY is genuinely silent >= heartbeatTimeoutMinutes', async () => {
+      const h = await startHarness();
+      activeHarnesses.push(h);
+
+      await h.store.saveSettings({ agyHeartbeatTimeoutMinutes: 95 });
+      await h.store.saveAgyHealth({
+        status: 'healthy',
+        lastHeartbeatAt: '2026-12-25T09:00:00+08:00',
+        lastSuccessAt: '2026-12-25T09:00:00+08:00',
+      });
+
+      await h.store.savePendingClusters([
+        {
+          id: 'clu-true-silence-1',
+          clusterId: 'clu-true-silence-1',
+          status: 'pending',
+          domain: 'geopolitics',
+          algoTitle: 'Major summit communique awaiting analysis',
+          algoSummary: 'Pending for 95+ min while AGY is genuinely silent.',
+          algoScore: 8.1,
+          fastTrackBreaking: false,
+          sources: [{ sourceName: 'Reuters', url: 'https://reuters.com/summit' }],
+          createdAt: '2026-12-25T09:02:00+08:00',
+          dateKey: '2026-12-25',
+        },
+      ]);
+
+      // 100 minutes after last AGY heartbeat (>= 95m) AND 98 minutes after cluster creation
+      const res = await h.orchestrator.runTick({
+        now: new Date('2026-12-25T10:40:00+08:00'),
+        trigger: 'cron',
+      });
+
+      expect(res.stats.watchdogTriggered).toBe(true);
+      expect(res.stats.watchdogAlertSent).toBe(true);
+      const orangeCards = h.sentCards.filter((c) => c.card?.header?.template === 'orange');
+      expect(orangeCards).toHaveLength(1);
+      expect(JSON.stringify(orangeCards[0].card)).toContain('AGY 分析端已静默超过 95 分钟');
+      expect((await h.store.getAgyHealth()).status).toBe('offline');
+      expect(await h.store.getPendingClusters({ status: 'pending' })).toHaveLength(0);
     });
   });
 });
